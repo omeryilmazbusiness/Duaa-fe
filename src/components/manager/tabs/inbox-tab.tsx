@@ -15,12 +15,14 @@ import {
   Languages,
   ListFilter,
   Loader2,
+  Forward,
   Mail,
   MailOpen,
   MailPlus,
   Package,
   Paperclip,
   RefreshCw,
+  Reply,
   Search,
   Sparkles,
   Star,
@@ -41,9 +43,55 @@ import { cn } from "@/lib/utils";
 import { useLocale } from "@/providers/locale-provider";
 
 type FilterKey = "all" | "unread" | "flagged" | InboxCategory;
+type ComposeMode = "new" | "reply" | "forward";
 
 const PAGE_SIZE = 10;
 const soft = { type: "spring" as const, stiffness: 380, damping: 32 };
+
+function withSubjectPrefix(subject: string, prefix: "Re:" | "Fwd:"): string {
+  const s = subject.trim();
+  if (!s) return prefix;
+  const escaped = prefix.replace(":", "\\:");
+  if (new RegExp(`^${escaped}\\s*`, "i").test(s)) return s;
+  return `${prefix} ${s}`;
+}
+
+function quoteMessage(message: InboxMessage, locale: string): string {
+  const when = new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(message.receivedAt));
+  const from = message.fromName
+    ? `${message.fromName} <${message.fromEmail}>`
+    : message.fromEmail || "—";
+  const quoted = (message.bodyText || message.preview || "")
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return `\n\nOn ${when}, ${from} wrote:\n${quoted}`;
+}
+
+function forwardBody(message: InboxMessage, locale: string): string {
+  const when = new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(message.receivedAt));
+  const from = message.fromName
+    ? `${message.fromName} <${message.fromEmail}>`
+    : message.fromEmail || "—";
+  const to = message.toEmails || "—";
+  return [
+    "",
+    "",
+    "---------- Forwarded message ---------",
+    `From: ${from}`,
+    `Date: ${when}`,
+    `Subject: ${message.subject || "—"}`,
+    `To: ${to}`,
+    "",
+    message.bodyText || message.preview || "",
+  ].join("\n");
+}
 
 function dayKey(iso: string): string {
   const d = new Date(iso);
@@ -136,6 +184,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const wid = session.workspace.id;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeMode, setComposeMode] = useState<ComposeMode>("new");
   const [to, setTo] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -311,6 +360,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     onSuccess: async () => {
       toast.success(t.inboxSendOk);
       setComposeOpen(false);
+      setComposeMode("new");
       setEnglishPreview(null);
       setTo("");
       setSubject("");
@@ -319,6 +369,25 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
+
+  const openCompose = (mode: ComposeMode, message?: InboxMessage) => {
+    setComposeMode(mode);
+    setEnglishPreview(null);
+    if (mode === "reply" && message) {
+      setTo(message.fromEmail || "");
+      setSubject(withSubjectPrefix(message.subject, "Re:"));
+      setBody(quoteMessage(message, locale));
+    } else if (mode === "forward" && message) {
+      setTo("");
+      setSubject(withSubjectPrefix(message.subject, "Fwd:"));
+      setBody(forwardBody(message, locale));
+    } else {
+      setTo("");
+      setSubject("");
+      setBody("");
+    }
+    setComposeOpen(true);
+  };
 
   if (statusQ.isLoading) {
     return (
@@ -430,10 +499,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
           <motion.button
             type="button"
             whileTap={reduce ? undefined : { scale: 0.97 }}
-            onClick={() => {
-              setComposeOpen(true);
-              setEnglishPreview(null);
-            }}
+            onClick={() => openCompose("new")}
             className="inline-flex h-10 items-center gap-2 rounded-full px-3.5 text-[14px] font-semibold text-zinc-900 transition hover:bg-zinc-100"
           >
             <MailPlus className="h-4 w-4" />
@@ -606,6 +672,8 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                 reduce={!!reduce}
                 onEnrich={() => enrich.mutate(selected.id)}
                 onFlag={() => flag.mutate({ id: selected.id, flagged: !selected.isFlagged })}
+                onReply={() => openCompose("reply", selected)}
+                onForward={() => openCompose("forward", selected)}
               />
             )}
           </AnimatePresence>
@@ -629,6 +697,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
               {composeOpen ? (
                 <ComposeSheet
                   t={t}
+                  mode={composeMode}
                   to={to}
                   subject={subject}
                   body={body}
@@ -644,6 +713,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                   }}
                   onClose={() => {
                     setComposeOpen(false);
+                    setComposeMode("new");
                     setEnglishPreview(null);
                   }}
                   onConvert={() => convert.mutate()}
@@ -668,6 +738,8 @@ function Detail({
   reduce,
   onEnrich,
   onFlag,
+  onReply,
+  onForward,
 }: {
   message: InboxMessage;
   t: Messages;
@@ -677,6 +749,8 @@ function Detail({
   reduce: boolean;
   onEnrich: () => void;
   onFlag: () => void;
+  onReply: () => void;
+  onForward: () => void;
 }) {
   const cat = categoryLabel(message.category, t);
   const CatIcon = message.category && message.category in FILTER_ICON ? FILTER_ICON[message.category as keyof typeof FILTER_ICON] : Mail;
@@ -718,7 +792,27 @@ function Detail({
               ) : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              aria-label={t.inboxReply}
+              title={t.inboxReply}
+              onClick={onReply}
+              data-testid="inbox-reply"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              <Reply className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              aria-label={t.inboxForward}
+              title={t.inboxForward}
+              onClick={onForward}
+              data-testid="inbox-forward"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              <Forward className="h-4 w-4" strokeWidth={1.8} />
+            </button>
             <button
               type="button"
               aria-label={message.isFlagged ? t.inboxUnflag : t.inboxFlag}
@@ -1142,6 +1236,7 @@ function FilterMenu({
 
 function ComposeSheet({
   t,
+  mode,
   to,
   subject,
   body,
@@ -1158,6 +1253,7 @@ function ComposeSheet({
   onConfirmSend,
 }: {
   t: Messages;
+  mode: ComposeMode;
   to: string;
   subject: string;
   body: string;
@@ -1174,6 +1270,9 @@ function ComposeSheet({
   onConfirmSend: () => void;
 }) {
   const canConvert = Boolean(body.trim() && to.trim() && subject.trim());
+  const title =
+    mode === "reply" ? t.inboxReplyTitle : mode === "forward" ? t.inboxForwardTitle : t.inboxNewEmail;
+  const TitleIcon = mode === "reply" ? Reply : mode === "forward" ? Forward : MailPlus;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -1186,7 +1285,7 @@ function ComposeSheet({
       className="fixed inset-0 z-[80] flex items-end justify-center bg-zinc-950/30 p-3 backdrop-blur-md sm:items-center sm:p-6"
       role="dialog"
       aria-modal="true"
-      aria-label={t.inboxNewEmail}
+      aria-label={title}
       data-testid="inbox-compose"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -1205,7 +1304,10 @@ function ComposeSheet({
           <button type="button" onClick={onClose} className="inline-flex h-9 w-9 items-center justify-center rounded-full text-zinc-500 hover:bg-zinc-100">
             <X className="h-4 w-4" />
           </button>
-          <p className="text-[16px] font-semibold text-zinc-950">{t.inboxNewEmail}</p>
+          <p className="inline-flex items-center gap-2 text-[16px] font-semibold text-zinc-950">
+            <TitleIcon className="h-4 w-4 text-zinc-500" strokeWidth={1.8} />
+            {title}
+          </p>
           {englishPreview ? (
             <button
               type="button"
