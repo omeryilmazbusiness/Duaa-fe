@@ -714,27 +714,36 @@ export class HttpKernelApi implements KernelApi {
     return this.http.request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}`).then(mapInboxMessage);
   }
 
+  flagInboxMessage(workspaceId: string, messageId: string, flagged: boolean): Promise<InboxMessage> {
+    return this.http
+      .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}/flag`, {
+        method: "PATCH",
+        body: JSON.stringify({ flagged }),
+      })
+      .then(mapInboxMessage);
+  }
+
   enrichInboxMessage(workspaceId: string, messageId: string): Promise<InboxMessage> {
     return this.http
       .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}/enrich`, { method: "POST" })
       .then(mapInboxMessage);
   }
 
-  saveOutlookApp(workspaceId: string, input: { clientId: string; clientSecret: string; tenant?: string }): Promise<InboxStatus> {
+  saveGmailApp(workspaceId: string, input: { clientId: string; clientSecret: string }): Promise<InboxStatus> {
     return this.http
-      .request(`/v1/workspaces/${workspaceId}/inbox/outlook/app`, {
+      .request(`/v1/workspaces/${workspaceId}/inbox/gmail/app`, {
         method: "POST",
         body: JSON.stringify(input),
       })
       .then(mapInboxStatus);
   }
 
-  startOutlookConnect(workspaceId: string): Promise<{ authUrl: string }> {
-    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/outlook/start`, { method: "POST" });
+  startGmailConnect(workspaceId: string): Promise<{ authUrl: string }> {
+    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/gmail/start`, { method: "POST" });
   }
 
   connectInboxDemo(workspaceId: string): Promise<InboxStatus> {
-    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/outlook/demo`, { method: "POST" }).then(mapInboxStatus);
+    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/gmail/demo`, { method: "POST" }).then(mapInboxStatus);
   }
 
   disconnectInbox(workspaceId: string): Promise<void> {

@@ -19,7 +19,7 @@ export interface InboxStatus {
   lastSyncStatus?: string;
   lastError?: string;
   unreadCount: number;
-  outlookReady: boolean;
+  gmailReady: boolean;
   hasAppCredentials?: boolean;
   authUrl?: string;
   redirectUrl?: string;
@@ -37,6 +37,7 @@ export interface InboxMessage {
   preview: string;
   receivedAt: string;
   isRead: boolean;
+  isFlagged: boolean;
   hasAttachments: boolean;
   category: InboxCategory | string;
   summary: string;

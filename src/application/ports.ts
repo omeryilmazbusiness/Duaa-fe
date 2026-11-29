@@ -210,9 +210,10 @@ export interface PortfolioPort {
   listInbox(workspaceId: string): Promise<InboxList>;
   syncInbox(workspaceId: string): Promise<InboxList>;
   getInboxMessage(workspaceId: string, messageId: string): Promise<InboxMessage>;
+  flagInboxMessage(workspaceId: string, messageId: string, flagged: boolean): Promise<InboxMessage>;
   enrichInboxMessage(workspaceId: string, messageId: string): Promise<InboxMessage>;
-  saveOutlookApp(workspaceId: string, input: { clientId: string; clientSecret: string; tenant?: string }): Promise<InboxStatus>;
-  startOutlookConnect(workspaceId: string): Promise<{ authUrl: string }>;
+  saveGmailApp(workspaceId: string, input: { clientId: string; clientSecret: string }): Promise<InboxStatus>;
+  startGmailConnect(workspaceId: string): Promise<{ authUrl: string }>;
   connectInboxDemo(workspaceId: string): Promise<InboxStatus>;
   disconnectInbox(workspaceId: string): Promise<void>;
   translateInboxCompose(workspaceId: string, text: string, targetLang: "en" | "tr"): Promise<InboxComposeTranslate>;

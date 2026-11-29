@@ -1,18 +1,36 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import type { LucideIcon } from "lucide-react";
 import {
+  AlertCircle,
+  Banknote,
+  CalendarDays,
+  Check,
+  ChevronDown,
   ChevronLeft,
+  ChevronRight,
   Inbox,
+  Languages,
+  ListFilter,
   Loader2,
+  Mail,
+  MailOpen,
   MailPlus,
+  Package,
   Paperclip,
   RefreshCw,
+  Search,
   Sparkles,
+  Star,
   Unplug,
+  UserRound,
+  X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { AiMark } from "@/components/assistant/ai-mark";
 import type { InboxCategory, InboxMessage, InboxStatus } from "@/domain/inbox/types";
 import type { SessionPayload } from "@/domain/session/types";
 import type { Messages } from "@/lib/i18n";
@@ -20,6 +38,35 @@ import { kernel } from "@/lib/kernel";
 import { qk } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 import { useLocale } from "@/providers/locale-provider";
+
+type FilterKey = "all" | "unread" | "flagged" | InboxCategory;
+
+const PAGE_SIZE = 10;
+const soft = { type: "spring" as const, stiffness: 380, damping: 32 };
+
+function dayKey(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+const FILTER_ICON: Record<Exclude<FilterKey, InboxCategory> | Exclude<InboxCategory, "">, LucideIcon> = {
+  all: Inbox,
+  unread: MailOpen,
+  flagged: Star,
+  guest: UserRound,
+  reservation: CalendarDays,
+  complaint: AlertCircle,
+  supplier: Package,
+  finance: Banknote,
+  staff: UserRound,
+  marketing: Mail,
+  internal: Inbox,
+  other: Mail,
+};
 
 function categoryLabel(cat: string, t: Messages): string {
   switch (cat as InboxCategory) {
@@ -54,13 +101,37 @@ function formatWhen(iso: string, locale: string): string {
   return new Intl.DateTimeFormat(locale, sameDay ? { timeStyle: "short" } : { month: "short", day: "numeric" }).format(d);
 }
 
-function looksArabic(text: string): boolean {
-  return /[\u0600-\u06FF]/.test(text);
+function matchesQuery(m: InboxMessage, q: string): boolean {
+  if (!q) return true;
+  const hay = [m.fromName, m.fromEmail, m.subject, m.preview, m.summary, m.summaryAr, m.bodyText, m.bodyAr]
+    .join("\n")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+function initials(name: string, email: string): string {
+  const src = (name || email || "?").trim();
+  const parts = src.split(/\s+/).filter(Boolean);
+  const first = parts[0]?.[0] ?? "?";
+  const second = parts[1]?.[0];
+  if (second) return (first + second).toUpperCase();
+  return src.slice(0, 2).toUpperCase() || "?";
+}
+
+function GmailMark({ className }: { className?: string }) {
+  return (
+    <span className={cn("relative inline-flex h-14 w-14 items-center justify-center rounded-[22px]", className)} aria-hidden>
+      <span className="absolute inset-0 rounded-[22px] bg-gradient-to-br from-rose-400 via-amber-300 to-sky-400 opacity-90 shadow-[0_16px_36px_-18px_rgba(234,67,53,0.55)]" />
+      <span className="absolute inset-[1px] rounded-[21px] bg-white/25" />
+      <Mail className="relative h-7 w-7 text-white drop-shadow-sm" strokeWidth={1.8} />
+    </span>
+  );
 }
 
 export function InboxTab({ session }: { session: SessionPayload }) {
   const { t, locale } = useLocale();
   const qc = useQueryClient();
+  const reduce = useReducedMotion();
   const wid = session.workspace.id;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
@@ -70,7 +141,13 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const [englishPreview, setEnglishPreview] = useState<string | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
-  const [tenant, setTenant] = useState("common");
+  const [search, setSearch] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [filter, setFilter] = useState<FilterKey>("all");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [dateOpen, setDateOpen] = useState(false);
+  const [page, setPage] = useState(0);
 
   const inbox = useQuery({
     queryKey: qk.inbox(wid),
@@ -80,11 +157,11 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const flag = params.get("outlook");
+    const flag = params.get("gmail");
     if (!flag) return;
     if (flag === "connected") toast.success(t.inboxConnectedToast);
     if (flag === "error") toast.error(t.inboxConnectError);
-    params.delete("outlook");
+    params.delete("gmail");
     const next = `${window.location.pathname}?${params.toString()}`.replace(/\?$/, "");
     window.history.replaceState({}, "", next);
     void qc.invalidateQueries({ queryKey: qk.inbox(wid) });
@@ -92,17 +169,47 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
   const messages = inbox.data?.messages ?? [];
   const status = inbox.data?.status;
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return messages.filter((m) => {
+      if (filter === "unread" && m.isRead) return false;
+      if (filter === "flagged" && !m.isFlagged) return false;
+      if (filter !== "all" && filter !== "unread" && filter !== "flagged" && m.category !== filter) return false;
+      const day = dayKey(m.receivedAt);
+      if (dateFrom && day && day < dateFrom) return false;
+      if (dateTo && day && day > dateTo) return false;
+      return matchesQuery(m, q);
+    });
+  }, [messages, search, filter, dateFrom, dateTo]);
+
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageStart = safePage * PAGE_SIZE;
+  const pageItems = filtered.slice(pageStart, pageStart + PAGE_SIZE);
+
+  useEffect(() => {
+    setPage(0);
+  }, [search, filter, dateFrom, dateTo]);
+
+  useEffect(() => {
+    if (page > pageCount - 1) setPage(Math.max(0, pageCount - 1));
+  }, [page, pageCount]);
+
   const selected = useMemo(
-    () => messages.find((m: InboxMessage) => m.id === selectedId) ?? messages[0] ?? null,
-    [messages, selectedId],
+    () => filtered.find((m) => m.id === selectedId) ?? pageItems[0] ?? filtered[0] ?? null,
+    [filtered, selectedId, pageItems],
   );
 
   useEffect(() => {
-    if (!selectedId && messages[0]) setSelectedId(messages[0].id);
-  }, [messages, selectedId]);
+    if (!selectedId && pageItems[0]) setSelectedId(pageItems[0].id);
+    if (selectedId && filtered.length > 0 && !filtered.some((m) => m.id === selectedId)) {
+      setSelectedId(pageItems[0]?.id ?? filtered[0]?.id ?? null);
+    }
+  }, [filtered, selectedId, pageItems]);
 
   const saveApp = useMutation({
-    mutationFn: () => kernel.saveOutlookApp(wid, { clientId, clientSecret, tenant }),
+    mutationFn: () => kernel.saveGmailApp(wid, { clientId, clientSecret }),
     onSuccess: async () => {
       toast.success(t.inboxAppSaved);
       setClientSecret("");
@@ -111,10 +218,10 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
 
-  const connectOutlook = useMutation({
+  const connectGmail = useMutation({
     mutationFn: async () => {
       if (status?.authUrl) return { authUrl: status.authUrl };
-      return kernel.startOutlookConnect(wid);
+      return kernel.startGmailConnect(wid);
     },
     onSuccess: (res) => {
       if (res.authUrl) window.location.href = res.authUrl;
@@ -158,9 +265,17 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
 
-  const prepareSend = useMutation({
+  const flag = useMutation({
+    mutationFn: ({ id, flagged }: { id: string; flagged: boolean }) => kernel.flagInboxMessage(wid, id, flagged),
+    onSuccess: async (msg) => {
+      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      setSelectedId(msg.id);
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+  });
+
+  const convert = useMutation({
     mutationFn: async () => {
-      if (!looksArabic(body)) return body;
       const res = await kernel.translateInboxCompose(wid, body, "en");
       return res.translated;
     },
@@ -189,140 +304,907 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
   if (inbox.isLoading) {
     return (
-      <div className="ios-settings flex min-h-[50vh] items-center justify-center rounded-[28px]">
-        <Loader2 className="h-7 w-7 animate-spin text-ios-secondary" />
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-zinc-400" />
       </div>
     );
   }
 
   if (!status?.connected) {
-    return <ConnectPane status={status} t={t} clientId={clientId} clientSecret={clientSecret} tenant={tenant}
-      onClientId={setClientId} onClientSecret={setClientSecret} onTenant={setTenant}
-      saving={saveApp.isPending} connecting={connectOutlook.isPending} demoPending={connectDemo.isPending}
-      onSave={() => saveApp.mutate()} onConnect={() => connectOutlook.mutate()} onDemo={() => connectDemo.mutate()} />;
+    return (
+      <ConnectPane
+        status={status}
+        t={t}
+        clientId={clientId}
+        clientSecret={clientSecret}
+        onClientId={setClientId}
+        onClientSecret={setClientSecret}
+        saving={saveApp.isPending}
+        connecting={connectGmail.isPending}
+        demoPending={connectDemo.isPending}
+        onSave={() => saveApp.mutate()}
+        onConnect={() => connectGmail.mutate()}
+        onDemo={() => connectDemo.mutate()}
+      />
+    );
   }
 
+  const filters: { key: FilterKey; label: string }[] = [
+    { key: "all", label: t.inboxFilterAll },
+    { key: "unread", label: t.inboxFilterUnread },
+    { key: "flagged", label: t.inboxFilterFlagged },
+    { key: "guest", label: t.catGuest },
+    { key: "reservation", label: t.catReservation },
+    { key: "complaint", label: t.catComplaint },
+    { key: "supplier", label: t.catSupplier },
+    { key: "finance", label: t.catFinance },
+  ];
+  const activeFilter = filters.find((f) => f.key === filter) ?? filters[0];
+
   return (
-    <div className="ios-settings -mx-1 overflow-hidden rounded-[28px]" data-testid="inbox-board">
-      <div className="flex items-center justify-between gap-3 px-4 pb-2 pt-4 sm:px-5">
+    <div className="-mx-1 min-h-[70vh]" data-testid="inbox-board">
+      <header className="flex flex-wrap items-end justify-between gap-3 px-1 pb-5 pt-1">
         <div className="min-w-0">
-          <p className="text-[13px] font-semibold uppercase tracking-[0.08em] text-ios-secondary">{t.tabInbox}</p>
-          <h1 className="truncate text-[28px] font-bold tracking-tight text-ios-label">{t.inboxTitle}</h1>
-          <p className="mt-0.5 truncate text-[13px] text-ios-secondary">
+          <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">{t.inboxTitle}</h1>
+          <p className="mt-0.5 truncate text-[13px] text-zinc-500">
             {t.inboxConnectedAs.replace("{email}", status.email || "—")}
+            {status.unreadCount > 0 ? ` · ${t.inboxUnread.replace("{count}", String(status.unreadCount))}` : ""}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <IconBtn aria={t.inboxSync} onClick={() => sync.mutate()} disabled={sync.isPending}>
-            <RefreshCw className={cn("h-[18px] w-[18px]", sync.isPending && "animate-spin")} />
-          </IconBtn>
-          <IconBtn aria={t.inboxCompose} onClick={() => { setComposeOpen(true); setEnglishPreview(null); }} tone="blue">
-            <MailPlus className="h-[18px] w-[18px]" />
-          </IconBtn>
+        <div className="flex items-center gap-1.5">
+          <ToolbarBtn label={t.inboxSync} onClick={() => sync.mutate()} disabled={sync.isPending}>
+            <RefreshCw className={cn("h-4 w-4", sync.isPending && "animate-spin")} />
+          </ToolbarBtn>
+          <motion.button
+            type="button"
+            whileTap={reduce ? undefined : { scale: 0.97 }}
+            onClick={() => {
+              setComposeOpen(true);
+              setEnglishPreview(null);
+            }}
+            className="inline-flex h-10 items-center gap-2 rounded-full px-3.5 text-[14px] font-semibold text-zinc-900 transition hover:bg-zinc-100"
+          >
+            <MailPlus className="h-4 w-4" />
+            {t.inboxNewEmail}
+          </motion.button>
         </div>
-      </div>
+      </header>
 
-      <div className="grid gap-3 px-3 pb-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)] lg:px-4">
-        <section className="overflow-hidden rounded-[22px] bg-ios-row shadow-[0_1px_0_rgba(0,0,0,0.04)]">
-          {messages.length === 0 ? (
-            <p className="px-4 py-10 text-center text-[15px] text-ios-secondary">{t.inboxEmpty}</p>
-          ) : (
-            <ul className="max-h-[70vh] divide-y divide-[#c6c6c8]/40 overflow-y-auto" data-testid="inbox-list">
-              {messages.map((m: InboxMessage) => {
+      <motion.div layout className="grid min-h-[62vh] gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)] lg:gap-5">
+        <aside className="flex min-h-[40vh] flex-col rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)]">
+          <div className="relative z-20 flex items-center gap-1.5 border-b border-zinc-100 px-3.5 py-3">
+            <label className="flex min-w-0 flex-1 items-center gap-2">
+              <Search className="h-4 w-4 shrink-0 text-zinc-400" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t.inboxSearchPlaceholder}
+                className="min-w-0 flex-1 bg-transparent text-[14px] text-zinc-900 outline-none placeholder:text-zinc-400"
+              />
+            </label>
+            <DateRangeMenu
+              open={dateOpen}
+              onOpenChange={(next) => {
+                setDateOpen(next);
+                if (next) setFilterOpen(false);
+              }}
+              dateFrom={dateFrom}
+              dateTo={dateTo}
+              onChangeFrom={setDateFrom}
+              onChangeTo={setDateTo}
+              onClear={() => {
+                setDateFrom("");
+                setDateTo("");
+              }}
+              locale={locale}
+              t={t}
+            />
+            <FilterMenu
+              open={filterOpen}
+              onOpenChange={(next) => {
+                setFilterOpen(next);
+                if (next) setDateOpen(false);
+              }}
+              filters={filters}
+              value={filter}
+              activeLabel={activeFilter?.label ?? t.inboxFilterAll}
+              onChange={(next) => {
+                setFilter(next);
+                setFilterOpen(false);
+              }}
+            />
+          </div>
+
+          <ul className="flex-1 overflow-y-auto px-1.5 py-1.5" data-testid="inbox-list">
+            {pageItems.length === 0 ? (
+              <li className="px-3 py-12 text-center text-[14px] text-zinc-500">{t.inboxNoResults}</li>
+            ) : (
+              pageItems.map((m) => {
                 const active = selected?.id === m.id;
                 return (
-                  <li key={m.id}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedId(m.id)}
+                  <motion.li
+                    key={m.id}
+                    layout
+                    initial={reduce ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={soft}
+                    className="mb-0.5"
+                  >
+                    <div
                       className={cn(
-                        "flex w-full gap-3 px-4 py-3.5 text-start transition-colors",
-                        active ? "bg-[#007aff]/10" : "active:bg-ios-press/60",
+                        "flex w-full items-stretch gap-0.5 rounded-[16px] transition-colors",
+                        active ? "bg-zinc-50" : "hover:bg-zinc-50/80",
                       )}
                     >
-                      <span className={cn("mt-2 h-2.5 w-2.5 shrink-0 rounded-full", m.isRead ? "bg-transparent" : "bg-ios-blue")} />
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-baseline justify-between gap-2">
-                          <span className={cn("truncate text-[15px]", m.isRead ? "font-medium text-ios-label" : "font-semibold text-ios-label")}>
-                            {m.fromName || m.fromEmail}
+                      <button
+                        type="button"
+                        aria-label={m.isFlagged ? t.inboxUnflag : t.inboxFlag}
+                        title={m.isFlagged ? t.inboxUnflag : t.inboxFlag}
+                        disabled={flag.isPending}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          flag.mutate({ id: m.id, flagged: !m.isFlagged });
+                        }}
+                        className="flex w-8 shrink-0 items-center justify-center text-zinc-300 transition hover:text-amber-500"
+                      >
+                        <Star className={cn("h-3.5 w-3.5", m.isFlagged && "fill-amber-400 text-amber-400")} strokeWidth={1.8} />
+                      </button>
+                      <button type="button" onClick={() => setSelectedId(m.id)} className="min-w-0 flex-1 py-3 pe-2.5 text-start">
+                        <span className="flex items-start gap-2.5">
+                          <span
+                            className={cn(
+                              "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tracking-wide",
+                              m.isRead ? "bg-zinc-100 text-zinc-500" : "bg-zinc-900 text-white",
+                            )}
+                          >
+                            {initials(m.fromName, m.fromEmail)}
                           </span>
-                          <span className="shrink-0 text-[12px] text-ios-secondary">{formatWhen(m.receivedAt, locale)}</span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-baseline justify-between gap-2">
+                              <span className={cn("truncate text-[14px]", m.isRead ? "font-medium text-zinc-700" : "font-semibold text-zinc-950")}>
+                                {m.fromName || m.fromEmail}
+                              </span>
+                              <span className="shrink-0 text-[11px] text-zinc-400">{formatWhen(m.receivedAt, locale)}</span>
+                            </span>
+                            <span className="mt-0.5 block truncate text-[13px] text-zinc-800">{m.subject || "—"}</span>
+                            <span
+                              className="mt-0.5 block line-clamp-2 text-[12px] leading-snug text-zinc-500"
+                              dir={m.summaryAr ? "rtl" : undefined}
+                              lang={m.summaryAr ? "ar" : undefined}
+                            >
+                              {m.summaryAr || m.preview}
+                            </span>
+                          </span>
                         </span>
-                        <span className="mt-0.5 block truncate text-[14px] text-ios-label">{m.subject || "—"}</span>
-                        {m.summaryAr ? (
-                          <span className="mt-1 block line-clamp-2 text-[13px] leading-snug text-ios-secondary" dir="rtl" lang="ar">
-                            {m.summaryAr}
-                          </span>
-                        ) : (
-                          <span className="mt-1 block truncate text-[13px] text-ios-secondary">{m.preview}</span>
-                        )}
-                        {m.category ? (
-                          <span className="mt-1.5 inline-flex rounded-full bg-[#f2f2f7] px-2 py-0.5 text-[11px] font-medium text-ios-tertiary">
-                            {categoryLabel(m.category, t)}
-                          </span>
-                        ) : null}
-                      </span>
-                    </button>
-                  </li>
+                      </button>
+                    </div>
+                  </motion.li>
                 );
-              })}
-            </ul>
-          )}
-        </section>
+              })
+            )}
+          </ul>
 
-        <section className="min-h-[420px] rounded-[22px] bg-ios-row p-4 shadow-[0_1px_0_rgba(0,0,0,0.04)] sm:p-5" data-testid="inbox-detail">
-          {!selected ? (
-            <EmptyDetail t={t} />
-          ) : (
-            <Detail message={selected} t={t} locale={locale} enriching={enrich.isPending} onEnrich={() => enrich.mutate(selected.id)} />
-          )}
-        </section>
-      </div>
+          {filtered.length > 0 ? (
+            <div className="flex items-center justify-between gap-2 border-t border-zinc-100 px-3.5 py-2.5">
+              <p className="text-[12px] font-medium tabular-nums text-zinc-500">
+                {t.inboxPageOf
+                  .replace("{from}", String(pageStart + 1))
+                  .replace("{to}", String(Math.min(pageStart + PAGE_SIZE, filtered.length)))
+                  .replace("{total}", String(filtered.length))}
+              </p>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label={t.inboxPagePrev}
+                  disabled={safePage <= 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-35"
+                >
+                  <ChevronLeft className="h-4 w-4 rtl:rotate-180" strokeWidth={1.9} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={t.inboxPageNext}
+                  disabled={safePage >= pageCount - 1}
+                  onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-35"
+                >
+                  <ChevronRight className="h-4 w-4 rtl:rotate-180" strokeWidth={1.9} />
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </aside>
 
-      <div className="flex items-center justify-between border-t border-[#c6c6c8]/50 px-4 py-3">
-        <button type="button" onClick={() => disconnect.mutate()} className="inline-flex items-center gap-1.5 text-[13px] font-medium text-ios-red">
+        <section
+          className="min-h-[420px] rounded-[24px] border border-zinc-200/70 bg-white px-4 py-4 shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] sm:px-6 sm:py-5"
+          data-testid="inbox-detail"
+        >
+          <AnimatePresence mode="wait">
+            {!selected ? (
+              <EmptyDetail key="empty" t={t} />
+            ) : (
+              <Detail
+                key={selected.id}
+                message={selected}
+                t={t}
+                locale={locale}
+                enriching={enrich.isPending}
+                flagging={flag.isPending}
+                reduce={!!reduce}
+                onEnrich={() => enrich.mutate(selected.id)}
+                onFlag={() => flag.mutate({ id: selected.id, flagged: !selected.isFlagged })}
+              />
+            )}
+          </AnimatePresence>
+        </section>
+      </motion.div>
+
+      <div className="mt-3 flex items-center justify-between px-1">
+        <button
+          type="button"
+          onClick={() => disconnect.mutate()}
+          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[13px] font-medium text-rose-600 transition hover:bg-rose-50"
+        >
           <Unplug className="h-3.5 w-3.5" />
           {t.inboxDisconnect}
         </button>
-        {status.unreadCount > 0 ? (
-          <span className="text-[12px] text-ios-secondary">{t.inboxUnread.replace("{count}", String(status.unreadCount))}</span>
-        ) : null}
       </div>
 
-      {composeOpen ? (
-        <ComposeSheet
-          t={t}
-          to={to}
-          subject={subject}
-          body={body}
-          englishPreview={englishPreview}
-          preparing={prepareSend.isPending}
-          sending={send.isPending}
-          onTo={setTo}
-          onSubject={setSubject}
-          onBody={setBody}
-          onClose={() => { setComposeOpen(false); setEnglishPreview(null); }}
-          onPrepare={() => prepareSend.mutate()}
-          onEditEnglish={() => setEnglishPreview(null)}
-          onConfirmSend={() => send.mutate(englishPreview || body)}
-        />
-      ) : null}
+      <AnimatePresence>
+        {composeOpen ? (
+          <ComposeSheet
+            t={t}
+            to={to}
+            subject={subject}
+            body={body}
+            englishPreview={englishPreview}
+            converting={convert.isPending}
+            sending={send.isPending}
+            reduce={!!reduce}
+            onTo={setTo}
+            onSubject={setSubject}
+            onBody={(v) => {
+              setBody(v);
+              if (englishPreview) setEnglishPreview(null);
+            }}
+            onClose={() => {
+              setComposeOpen(false);
+              setEnglishPreview(null);
+            }}
+            onConvert={() => convert.mutate()}
+            onEditDraft={() => setEnglishPreview(null)}
+            onConfirmSend={() => send.mutate(englishPreview || body)}
+          />
+        ) : null}
+      </AnimatePresence>
     </div>
   );
 }
 
+function Detail({
+  message,
+  t,
+  locale,
+  enriching,
+  flagging,
+  reduce,
+  onEnrich,
+  onFlag,
+}: {
+  message: InboxMessage;
+  t: Messages;
+  locale: string;
+  enriching: boolean;
+  flagging: boolean;
+  reduce: boolean;
+  onEnrich: () => void;
+  onFlag: () => void;
+}) {
+  const cat = categoryLabel(message.category, t);
+  const CatIcon = message.category && message.category in FILTER_ICON ? FILTER_ICON[message.category as keyof typeof FILTER_ICON] : Mail;
+  return (
+    <motion.article
+      initial={reduce ? false : { opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={reduce ? undefined : { opacity: 0, y: -6 }}
+      transition={soft}
+      className="flex h-full flex-col"
+    >
+      <header className="pb-5 pt-1 lg:pt-2">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[22px] font-semibold leading-snug tracking-tight text-zinc-950">
+              {message.subject || "—"}
+            </h2>
+            <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-zinc-500">
+              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800">
+                <UserRound className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.8} />
+                {message.fromName || message.fromEmail}
+              </span>
+              {message.fromEmail ? <span className="text-zinc-400">{message.fromEmail}</span> : null}
+              <span className="text-zinc-300">·</span>
+              <span className="text-zinc-400">{formatWhen(message.receivedAt, locale)}</span>
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-zinc-500">
+              {cat ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <CatIcon className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.8} />
+                  {cat}
+                </span>
+              ) : null}
+              {message.hasAttachments ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.8} />
+                  Attachment
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label={message.isFlagged ? t.inboxUnflag : t.inboxFlag}
+              disabled={flagging}
+              onClick={onFlag}
+              className={cn(
+                "inline-flex h-9 w-9 items-center justify-center rounded-lg transition",
+                message.isFlagged ? "text-amber-500" : "text-zinc-400 hover:bg-zinc-50 hover:text-amber-500",
+              )}
+            >
+              <Star className={cn("h-4 w-4", message.isFlagged && "fill-current")} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={onEnrich}
+              disabled={enriching}
+              data-testid="inbox-run-ai"
+              className="inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-50"
+            >
+              {enriching ? <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" /> : <AiMark />}
+              <span>{enriching ? t.inboxEnriching : t.inboxRunWithAI}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="flex-1 space-y-4 overflow-y-auto pb-2">
+        {message.summaryAr || message.summary ? (
+          <ContentFrame icon={Sparkles} label={t.inboxAiSummary} tone="ai">
+            {message.summaryAr ? (
+              <p className="text-[17px] leading-[1.65] text-zinc-900" dir="rtl" lang="ar">
+                {message.summaryAr}
+              </p>
+            ) : null}
+            {message.summaryAr && message.summary ? <div className="my-3 h-px bg-gradient-to-r from-violet-200/70 via-sky-200/70 to-fuchsia-200/70" /> : null}
+            {message.summary ? (
+              <p className={cn("text-[15px] leading-relaxed text-zinc-600", message.summaryAr && "mt-0")}>{message.summary}</p>
+            ) : null}
+          </ContentFrame>
+        ) : null}
+
+        {message.bodyAr ? (
+          <ContentFrame icon={Languages} label={t.inboxArabic} labelDir="ltr">
+            <div dir="rtl" lang="ar">
+              <p className="whitespace-pre-wrap text-[16px] leading-[1.75] text-zinc-900">{message.bodyAr}</p>
+            </div>
+          </ContentFrame>
+        ) : null}
+
+        <ContentFrame icon={Mail} label={t.inboxOriginalMail}>
+          <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-zinc-700">{message.bodyText}</p>
+        </ContentFrame>
+      </div>
+    </motion.article>
+  );
+}
+
+function ContentFrame({
+  icon: Icon,
+  label,
+  labelDir,
+  tone = "plain",
+  children,
+}: {
+  icon: LucideIcon;
+  label: string;
+  labelDir?: "ltr" | "rtl";
+  tone?: "plain" | "ai";
+  children: React.ReactNode;
+}) {
+  if (tone === "ai") {
+    return (
+      <section className="duaa-ai-ring max-w-3xl rounded-[22px] p-[1.5px] shadow-[0_18px_40px_-28px_rgba(124,58,237,0.35)]">
+        <div className="rounded-[20.5px] bg-gradient-to-br from-violet-50/90 via-white to-sky-50/80 px-4 py-3.5 sm:px-5 sm:py-4">
+          <p className="mb-2.5 inline-flex items-center gap-1.5 text-[12px] font-semibold" dir={labelDir}>
+            <span className="duaa-ai-orb inline-flex h-5 w-5 items-center justify-center rounded-full text-white">
+              <Icon className="h-3 w-3" strokeWidth={2} />
+            </span>
+            <span className="duaa-ai-text tracking-[0.02em]">{label}</span>
+          </p>
+          {children}
+        </div>
+      </section>
+    );
+  }
+  return (
+    <section className="max-w-3xl rounded-[20px] border border-zinc-200/70 bg-zinc-50/40 px-4 py-3.5 sm:px-5 sm:py-4">
+      <p className="mb-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-500" dir={labelDir}>
+        <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
+        {label}
+      </p>
+      {children}
+    </section>
+  );
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function toDayKey(y: number, m: number, d: number): string {
+  return `${y}-${pad2(m + 1)}-${pad2(d)}`;
+}
+
+function monthLabel(y: number, m: number, locale: string): string {
+  return new Intl.DateTimeFormat(locale, { month: "long", year: "numeric" }).format(new Date(y, m, 1));
+}
+
+function formatShortDate(iso: string, locale: string): string {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-").map(Number);
+  if (!y || !m || !d) return iso;
+  return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(new Date(y, m - 1, d));
+}
+
+function DateRangeMenu({
+  open,
+  onOpenChange,
+  dateFrom,
+  dateTo,
+  onChangeFrom,
+  onChangeTo,
+  onClear,
+  locale,
+  t,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  dateFrom: string;
+  dateTo: string;
+  onChangeFrom: (v: string) => void;
+  onChangeTo: (v: string) => void;
+  onClear: () => void;
+  locale: string;
+  t: Messages;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const seed = dateFrom || dateTo || dayKey(new Date().toISOString());
+  const [viewY, setViewY] = useState(() => Number(seed.slice(0, 4)));
+  const [viewM, setViewM] = useState(() => Number(seed.slice(5, 7)) - 1);
+  const [picking, setPicking] = useState<"from" | "to">("from");
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointer(e: MouseEvent) {
+      if (!rootRef.current?.contains(e.target as Node)) onOpenChange(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onOpenChange(false);
+    }
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onOpenChange]);
+
+  useEffect(() => {
+    if (!open) return;
+    const src = picking === "from" ? dateFrom || dateTo : dateTo || dateFrom;
+    if (!src) return;
+    setViewY(Number(src.slice(0, 4)));
+    setViewM(Number(src.slice(5, 7)) - 1);
+  }, [open, picking, dateFrom, dateTo]);
+
+  const active = Boolean(dateFrom || dateTo);
+  const firstWeekday = new Date(viewY, viewM, 1).getDay();
+  const daysInMonth = new Date(viewY, viewM + 1, 0).getDate();
+  const cells: Array<number | null> = [...Array(firstWeekday).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
+  while (cells.length % 7 !== 0) cells.push(null);
+
+  function shiftMonth(delta: number) {
+    const next = new Date(viewY, viewM + delta, 1);
+    setViewY(next.getFullYear());
+    setViewM(next.getMonth());
+  }
+
+  function pickDay(day: number) {
+    const key = toDayKey(viewY, viewM, day);
+    if (picking === "from") {
+      onChangeFrom(key);
+      if (dateTo && key > dateTo) onChangeTo("");
+      setPicking("to");
+      return;
+    }
+    if (dateFrom && key < dateFrom) {
+      onChangeTo(dateFrom);
+      onChangeFrom(key);
+    } else {
+      onChangeTo(key);
+    }
+    onOpenChange(false);
+  }
+
+  const weekdays = useMemo(() => {
+    const base = new Date(2024, 0, 7); // Sunday
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(base);
+      d.setDate(base.getDate() + i);
+      return new Intl.DateTimeFormat(locale, { weekday: "narrow" }).format(d);
+    });
+  }, [locale]);
+
+  return (
+    <div ref={rootRef} className="relative shrink-0">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={t.inboxDateFrom}
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          "inline-flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-[12.5px] font-medium transition",
+          active || open ? "bg-zinc-100 text-zinc-900" : "text-zinc-500 hover:bg-zinc-50 hover:text-zinc-800",
+        )}
+        data-testid="inbox-date-trigger"
+      >
+        <CalendarDays className="h-3.5 w-3.5" strokeWidth={1.9} />
+        {active ? (
+          <span className="max-w-[7.5rem] truncate tabular-nums">
+            {formatShortDate(dateFrom, locale) || "…"}
+            {dateTo ? `–${formatShortDate(dateTo, locale)}` : ""}
+          </span>
+        ) : null}
+      </button>
+      <AnimatePresence>
+        {open ? (
+          <motion.div
+            role="dialog"
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ duration: 0.16, ease: [0.32, 0.72, 0, 1] }}
+            className="absolute end-0 top-[calc(100%+8px)] z-40 w-[272px] overflow-hidden rounded-[18px] border border-zinc-200/80 bg-white p-3 shadow-[0_24px_48px_-28px_rgba(15,23,42,0.5)]"
+            data-testid="inbox-date-menu"
+          >
+            <div className="mb-2.5 grid grid-cols-2 gap-1 rounded-xl bg-zinc-50 p-1">
+              <button
+                type="button"
+                onClick={() => setPicking("from")}
+                className={cn(
+                  "rounded-lg px-2 py-1.5 text-[12px] font-medium transition",
+                  picking === "from" ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500",
+                )}
+              >
+                {t.inboxDateFrom}
+                <span className="mt-0.5 block truncate text-[11px] font-normal tabular-nums text-zinc-400">
+                  {dateFrom ? formatShortDate(dateFrom, locale) : "—"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPicking("to")}
+                className={cn(
+                  "rounded-lg px-2 py-1.5 text-[12px] font-medium transition",
+                  picking === "to" ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500",
+                )}
+              >
+                {t.inboxDateTo}
+                <span className="mt-0.5 block truncate text-[11px] font-normal tabular-nums text-zinc-400">
+                  {dateTo ? formatShortDate(dateTo, locale) : "—"}
+                </span>
+              </button>
+            </div>
+
+            <div className="mb-2 flex items-center justify-between">
+              <button type="button" onClick={() => shiftMonth(-1)} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-50" aria-label="Previous month">
+                <ChevronLeft className="h-4 w-4 rtl:rotate-180" strokeWidth={1.9} />
+              </button>
+              <p className="text-[13px] font-semibold capitalize text-zinc-900">{monthLabel(viewY, viewM, locale)}</p>
+              <button type="button" onClick={() => shiftMonth(1)} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-50" aria-label="Next month">
+                <ChevronRight className="h-4 w-4 rtl:rotate-180" strokeWidth={1.9} />
+              </button>
+            </div>
+
+            <div className="mb-1 grid grid-cols-7 gap-0.5">
+              {weekdays.map((w, i) => (
+                <span key={`${w}-${i}`} className="py-1 text-center text-[10px] font-medium text-zinc-400">
+                  {w}
+                </span>
+              ))}
+            </div>
+            <div className="grid grid-cols-7 gap-0.5">
+              {cells.map((day, i) => {
+                if (!day) return <span key={`e-${i}`} className="h-8" />;
+                const key = toDayKey(viewY, viewM, day);
+                const isFrom = key === dateFrom;
+                const isTo = key === dateTo;
+                const inRange = Boolean(dateFrom && dateTo && key >= dateFrom && key <= dateTo);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => pickDay(day)}
+                    className={cn(
+                      "h-8 rounded-lg text-[12.5px] font-medium tabular-nums transition",
+                      isFrom || isTo
+                        ? "bg-zinc-900 text-white"
+                        : inRange
+                          ? "bg-zinc-100 text-zinc-800"
+                          : "text-zinc-700 hover:bg-zinc-50",
+                    )}
+                  >
+                    {day}
+                  </button>
+                );
+              })}
+            </div>
+
+            {active ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClear();
+                  setPicking("from");
+                }}
+                className="mt-2.5 w-full rounded-xl px-2 py-2 text-[12.5px] font-medium text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-800"
+              >
+                {t.inboxDateClear}
+              </button>
+            ) : null}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function FilterMenu({
+  open,
+  onOpenChange,
+  filters,
+  value,
+  activeLabel,
+  onChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  filters: { key: FilterKey; label: string }[];
+  value: FilterKey;
+  activeLabel: string;
+  onChange: (key: FilterKey) => void;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    function onPointer(e: MouseEvent) {
+      if (!rootRef.current?.contains(e.target as Node)) onOpenChange(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onOpenChange(false);
+    }
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onOpenChange]);
+
+  const ActiveIcon = FILTER_ICON[value === "" ? "other" : value] ?? ListFilter;
+  const filtered = value !== "all";
+
+  return (
+    <div ref={rootRef} className="relative shrink-0">
+      <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={activeLabel}
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          "inline-flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-[12.5px] font-medium transition",
+          filtered || open ? "bg-zinc-100 text-zinc-900" : "text-zinc-500 hover:bg-zinc-50 hover:text-zinc-800",
+        )}
+        data-testid="inbox-filter-trigger"
+      >
+        <ListFilter className="h-3.5 w-3.5" strokeWidth={1.9} />
+        <span className="max-w-[7.5rem] truncate">{activeLabel}</span>
+        <ChevronDown className={cn("h-3.5 w-3.5 text-zinc-400 transition", open && "rotate-180")} strokeWidth={1.9} />
+      </button>
+      <AnimatePresence>
+        {open ? (
+          <motion.div
+            role="listbox"
+            initial={{ opacity: 0, y: 6, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ duration: 0.16, ease: [0.32, 0.72, 0, 1] }}
+            className="absolute end-0 top-[calc(100%+8px)] z-40 w-56 overflow-hidden rounded-[18px] border border-zinc-200/80 bg-white p-1.5 shadow-[0_24px_48px_-28px_rgba(15,23,42,0.5)]"
+            data-testid="inbox-filter-menu"
+          >
+            {filters.map((f) => {
+              const Icon = FILTER_ICON[f.key === "" ? "other" : f.key] ?? ActiveIcon;
+              const selected = value === f.key;
+              return (
+                <button
+                  key={f.key}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => onChange(f.key)}
+                  className={cn(
+                    "flex w-full items-center gap-2.5 rounded-[12px] px-2.5 py-2 text-start text-[13px] transition",
+                    selected ? "bg-zinc-100 font-medium text-zinc-950" : "text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900",
+                  )}
+                >
+                  <Icon className={cn("h-3.5 w-3.5", selected ? "text-zinc-800" : "text-zinc-400")} strokeWidth={1.8} />
+                  <span className="min-w-0 flex-1 truncate">{f.label}</span>
+                  {selected ? <Check className="h-3.5 w-3.5 text-zinc-700" strokeWidth={2} /> : null}
+                </button>
+              );
+            })}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function ComposeSheet({
+  t,
+  to,
+  subject,
+  body,
+  englishPreview,
+  converting,
+  sending,
+  reduce,
+  onTo,
+  onSubject,
+  onBody,
+  onClose,
+  onConvert,
+  onEditDraft,
+  onConfirmSend,
+}: {
+  t: Messages;
+  to: string;
+  subject: string;
+  body: string;
+  englishPreview: string | null;
+  converting: boolean;
+  sending: boolean;
+  reduce: boolean;
+  onTo: (v: string) => void;
+  onSubject: (v: string) => void;
+  onBody: (v: string) => void;
+  onClose: () => void;
+  onConvert: () => void;
+  onEditDraft: () => void;
+  onConfirmSend: () => void;
+}) {
+  const canConvert = Boolean(body.trim() && to.trim() && subject.trim());
+  return (
+    <motion.div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-zinc-950/30 p-3 backdrop-blur-md sm:items-center sm:p-6"
+      role="dialog"
+      aria-modal
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      onClick={onClose}
+    >
+      <motion.div
+        initial={reduce ? { opacity: 0 } : { opacity: 0, y: 28, scale: 0.96 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={reduce ? { opacity: 0 } : { opacity: 0, y: 20, scale: 0.97 }}
+        transition={soft}
+        onClick={(e) => e.stopPropagation()}
+        className="ios-glass flex max-h-[min(880px,calc(100dvh-1.5rem))] w-full max-w-3xl flex-col overflow-hidden rounded-[28px] bg-white/90 shadow-[0_40px_100px_-30px_rgba(15,23,42,0.45)] ring-1 ring-inset ring-white/70"
+      >
+        <div className="flex items-center justify-between px-5 py-4 sm:px-6">
+          <button type="button" onClick={onClose} className="inline-flex h-9 w-9 items-center justify-center rounded-full text-zinc-500 hover:bg-zinc-100">
+            <X className="h-4 w-4" />
+          </button>
+          <p className="text-[16px] font-semibold text-zinc-950">{t.inboxNewEmail}</p>
+          {englishPreview ? (
+            <button
+              type="button"
+              onClick={onConfirmSend}
+              disabled={sending}
+              className="rounded-full bg-zinc-900 px-4 py-2 text-[14px] font-semibold text-white disabled:opacity-40"
+            >
+              {sending ? "…" : t.inboxConfirmSend}
+            </button>
+          ) : (
+            <span className="w-16" />
+          )}
+        </div>
+
+        {!englishPreview ? (
+          <div className="flex min-h-0 flex-1 flex-col px-5 pb-5 sm:px-6">
+            <Field label={t.inboxTo} value={to} onChange={onTo} placeholder="guest@example.com" />
+            <Field label={t.inboxSubject} value={subject} onChange={onSubject} />
+            <label className="mt-2 flex min-h-0 flex-1 flex-col">
+              <span className="text-[12px] font-medium text-zinc-500">{t.inboxBody}</span>
+              <textarea
+                className="mt-2 min-h-[280px] flex-1 resize-none rounded-2xl bg-zinc-50/90 px-4 py-3 text-[15px] leading-relaxed text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.04] focus:bg-white sm:min-h-[360px]"
+                dir="auto"
+                value={body}
+                onChange={(e) => onBody(e.target.value)}
+                placeholder={t.inboxComposePlaceholder}
+              />
+            </label>
+            <p className="mt-3 text-[12px] text-zinc-500">{t.inboxSendHint}</p>
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onConvert}
+                disabled={!canConvert || converting}
+                className="duaa-ai-ring inline-flex h-11 items-center gap-2 rounded-full ps-2.5 pe-4 shadow-[0_12px_40px_-16px_rgba(124,58,237,0.45)] disabled:opacity-40"
+              >
+                {converting ? (
+                  <span className="duaa-ai-orb inline-flex h-7 w-7 items-center justify-center rounded-full text-white">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  </span>
+                ) : (
+                  <AiMark />
+                )}
+                <span className="duaa-ai-text text-[13px] font-semibold tracking-[0.04em]">
+                  {converting ? t.inboxEnriching : t.inboxConvertToEnglish}
+                </span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4 px-5 pb-6 sm:px-6">
+            <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-zinc-400">{t.inboxEnglishPreview}</p>
+            <p className="min-h-[240px] whitespace-pre-wrap rounded-2xl bg-zinc-50/90 px-4 py-4 text-[15px] leading-relaxed text-zinc-900 sm:min-h-[320px]">
+              {englishPreview}
+            </p>
+            <button type="button" onClick={onEditDraft} className="text-[14px] font-medium text-sky-600">
+              {t.inboxEditArabic}
+            </button>
+          </div>
+        )}
+      </motion.div>
+    </motion.div>
+  );
+}
+
 function ConnectPane({
-  status, t, clientId, clientSecret, tenant, onClientId, onClientSecret, onTenant,
-  saving, connecting, demoPending, onSave, onConnect, onDemo,
+  status,
+  t,
+  clientId,
+  clientSecret,
+  onClientId,
+  onClientSecret,
+  saving,
+  connecting,
+  demoPending,
+  onSave,
+  onConnect,
+  onDemo,
 }: {
   status?: InboxStatus;
   t: Messages;
   clientId: string;
   clientSecret: string;
-  tenant: string;
   onClientId: (v: string) => void;
   onClientSecret: (v: string) => void;
-  onTenant: (v: string) => void;
   saving: boolean;
   connecting: boolean;
   demoPending: boolean;
@@ -330,197 +1212,79 @@ function ConnectPane({
   onConnect: () => void;
   onDemo: () => void;
 }) {
-  const ready = Boolean(status?.outlookReady || status?.hasAppCredentials);
+  const ready = Boolean(status?.gmailReady || status?.hasAppCredentials);
   return (
-    <div className="ios-settings mx-auto max-w-lg space-y-4 rounded-[28px] p-4 sm:p-5" data-testid="inbox-connect">
-      <header className="px-1 pt-2">
-        <p className="text-[13px] font-semibold uppercase tracking-[0.08em] text-ios-secondary">{t.tabInbox}</p>
-        <h1 className="mt-1 text-[28px] font-bold tracking-tight text-ios-label">{t.inboxConnectTitle}</h1>
-        <p className="mt-2 text-[15px] leading-relaxed text-ios-secondary">{t.inboxConnectBody}</p>
-      </header>
-
-      <div className="overflow-hidden rounded-[22px] bg-ios-row">
-        <div className="flex items-center gap-3 px-4 py-3.5">
-          <span className="flex h-10 w-10 items-center justify-center rounded-[12px] bg-ios-blue text-white">
-            <Inbox className="h-5 w-5" strokeWidth={1.8} />
-          </span>
-          <div className="min-w-0">
-            <p className="text-[15px] font-semibold text-ios-label">{t.inboxOutlookAppTitle}</p>
-            <p className="text-[13px] text-ios-secondary">{t.inboxOutlookAppHint}</p>
-          </div>
-        </div>
-        <div className="ios-hairline mx-4" />
-        <label className="block px-4 py-3">
-          <span className="text-[12px] font-medium text-ios-secondary">Client ID</span>
-          <input className="mt-1 w-full rounded-xl bg-[#f2f2f7] px-3 py-2.5 text-[15px] text-ios-label outline-none" value={clientId} onChange={(e) => onClientId(e.target.value)} autoComplete="off" />
-        </label>
-        <div className="ios-hairline mx-4" />
-        <label className="block px-4 py-3">
-          <span className="text-[12px] font-medium text-ios-secondary">Client secret</span>
-          <input type="password" className="mt-1 w-full rounded-xl bg-[#f2f2f7] px-3 py-2.5 text-[15px] text-ios-label outline-none" value={clientSecret} onChange={(e) => onClientSecret(e.target.value)} autoComplete="off" />
-        </label>
-        <div className="ios-hairline mx-4" />
-        <label className="block px-4 py-3">
-          <span className="text-[12px] font-medium text-ios-secondary">Tenant</span>
-          <input className="mt-1 w-full rounded-xl bg-[#f2f2f7] px-3 py-2.5 text-[15px] text-ios-label outline-none" value={tenant} onChange={(e) => onTenant(e.target.value)} placeholder="common" />
-        </label>
-        {status?.redirectUrl ? (
-          <>
-            <div className="ios-hairline mx-4" />
-            <div className="px-4 py-3">
-              <p className="text-[12px] font-medium text-ios-secondary">{t.inboxRedirectLabel}</p>
-              <p className="mt-1 break-all rounded-xl bg-[#f2f2f7] px-3 py-2 font-mono text-[12px] text-ios-label">{status.redirectUrl}</p>
+    <div className="mx-auto max-w-lg py-4" data-testid="inbox-connect">
+      <div className="relative overflow-hidden rounded-[32px] bg-gradient-to-br from-rose-50 via-white to-sky-50 p-[1px] shadow-[0_28px_60px_-36px_rgba(15,23,42,0.45)]">
+        <div className="ios-glass rounded-[31px] bg-white/75 px-5 py-6 backdrop-blur-xl sm:px-7 sm:py-8">
+          <div className="flex flex-col items-start gap-4">
+            <GmailMark />
+            <div>
+              <h1 className="text-[28px] font-semibold tracking-tight text-zinc-950">{t.inboxConnectTitle}</h1>
+              <p className="mt-2 text-[14px] leading-relaxed text-zinc-500">{t.inboxConnectBody}</p>
             </div>
-          </>
-        ) : null}
-      </div>
+          </div>
 
-      <div className="flex flex-col gap-2 px-1">
-        <button type="button" onClick={onSave} disabled={saving || !clientId.trim() || !clientSecret.trim()}
-          className="rounded-2xl bg-ios-blue px-4 py-3.5 text-[16px] font-semibold text-white disabled:opacity-40">
-          {saving ? t.inboxEnriching : t.inboxSaveApp}
-        </button>
-        <button type="button" onClick={onConnect} disabled={connecting || !ready}
-          className="rounded-2xl bg-ios-row px-4 py-3.5 text-[16px] font-semibold text-ios-blue shadow-[0_1px_0_rgba(0,0,0,0.04)] disabled:opacity-40">
-          {connecting ? t.inboxEnriching : t.inboxConnectOutlook}
-        </button>
-        <button type="button" onClick={onDemo} disabled={demoPending}
-          className="rounded-2xl px-4 py-3 text-[15px] font-medium text-ios-secondary disabled:opacity-40">
-          {t.inboxConnectDemo}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function Detail({ message, t, locale, enriching, onEnrich }: { message: InboxMessage; t: Messages; locale: string; enriching: boolean; onEnrich: () => void }) {
-  return (
-    <article className="space-y-4">
-      <header className="space-y-1 border-b border-[#c6c6c8]/40 pb-4">
-        <div className="flex flex-wrap items-center gap-2">
-          {message.category ? (
-            <span className="rounded-full bg-[#f2f2f7] px-2.5 py-0.5 text-[11px] font-semibold text-ios-tertiary">
-              {categoryLabel(message.category, t)}
-            </span>
-          ) : null}
-          {message.hasAttachments ? <Paperclip className="h-3.5 w-3.5 text-ios-secondary" /> : null}
-        </div>
-        <h2 className="text-[22px] font-bold tracking-tight text-ios-label">{message.subject || "—"}</h2>
-        <p className="text-[14px] text-ios-secondary">
-          {t.inboxFrom}{" "}
-          <span className="font-medium text-ios-label">{message.fromName || message.fromEmail}</span>
-          {message.fromEmail ? ` · ${message.fromEmail}` : ""}
-        </p>
-        <p className="text-[12px] text-ios-tertiary">{formatWhen(message.receivedAt, locale)}</p>
-      </header>
-
-      <button
-        type="button"
-        onClick={onEnrich}
-        disabled={enriching}
-        className="inline-flex items-center gap-2 rounded-full bg-[#f2f2f7] px-3.5 py-2 text-[13px] font-semibold text-ios-blue disabled:opacity-50"
-      >
-        {enriching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-        {enriching ? t.inboxEnriching : t.inboxEnrich}
-      </button>
-
-      {message.summaryAr ? (
-        <section className="rounded-2xl bg-[#f2f2f7] px-4 py-3" dir="rtl" lang="ar">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-ios-secondary">{t.inboxArabicSummary}</p>
-          <p className="mt-1 text-[16px] leading-relaxed text-ios-label">{message.summaryAr}</p>
-        </section>
-      ) : null}
-
-      {message.summary ? (
-        <section className="rounded-2xl bg-[#fff8e8] px-4 py-3">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#a67c00]">{t.inboxSummary}</p>
-          <p className="mt-1 text-[14px] leading-relaxed text-ios-label">{message.summary}</p>
-        </section>
-      ) : null}
-
-      {message.bodyAr ? (
-        <section className="rounded-2xl bg-[#eefbf3] px-4 py-3" dir="rtl" lang="ar">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#1f7a45]">{t.inboxArabic}</p>
-          <p className="mt-1 whitespace-pre-wrap text-[16px] leading-relaxed text-ios-label">{message.bodyAr}</p>
-        </section>
-      ) : null}
-
-      <section>
-        <p className="text-[11px] font-semibold uppercase tracking-wider text-ios-secondary">{t.inboxOriginal}</p>
-        <p className="mt-2 whitespace-pre-wrap text-[15px] leading-relaxed text-ios-label">{message.bodyText}</p>
-      </section>
-    </article>
-  );
-}
-
-function ComposeSheet({
-  t, to, subject, body, englishPreview, preparing, sending,
-  onTo, onSubject, onBody, onClose, onPrepare, onEditEnglish, onConfirmSend,
-}: {
-  t: Messages;
-  to: string;
-  subject: string;
-  body: string;
-  englishPreview: string | null;
-  preparing: boolean;
-  sending: boolean;
-  onTo: (v: string) => void;
-  onSubject: (v: string) => void;
-  onBody: (v: string) => void;
-  onClose: () => void;
-  onPrepare: () => void;
-  onEditEnglish: () => void;
-  onConfirmSend: () => void;
-}) {
-  return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/25 p-3 backdrop-blur-[2px] sm:items-center" role="dialog" aria-modal>
-      <div className="ios-settings w-full max-w-lg overflow-hidden rounded-[28px] bg-ios-grouped shadow-2xl">
-        <div className="flex items-center justify-between px-4 py-3">
-          <button type="button" onClick={onClose} className="text-[16px] font-medium text-ios-blue">{t.cancel}</button>
-          <p className="text-[16px] font-semibold text-ios-label">{t.inboxCompose}</p>
-          {!englishPreview ? (
-            <button type="button" onClick={onPrepare} disabled={preparing || !body.trim() || !to.trim() || !subject.trim()}
-              className="text-[16px] font-semibold text-ios-blue disabled:opacity-35">
-              {preparing ? "…" : t.inboxSend}
-            </button>
-          ) : (
-            <button type="button" onClick={onConfirmSend} disabled={sending}
-              className="text-[16px] font-semibold text-ios-blue disabled:opacity-35">
-              {sending ? "…" : t.inboxConfirmSend}
-            </button>
-          )}
-        </div>
-
-        {!englishPreview ? (
-          <div className="mx-3 mb-4 overflow-hidden rounded-[18px] bg-ios-row">
-            <Field label={t.inboxTo} value={to} onChange={onTo} placeholder="guest@example.com" />
-            <div className="ios-hairline mx-4" />
-            <Field label={t.inboxSubject} value={subject} onChange={onSubject} />
-            <div className="ios-hairline mx-4" />
-            <label className="block px-4 py-3">
-              <span className="text-[12px] font-medium text-ios-secondary">{t.inboxBody} · AR</span>
-              <textarea
-                className="mt-1 min-h-40 w-full resize-none bg-transparent text-[16px] leading-relaxed text-ios-label outline-none"
-                dir="auto"
-                value={body}
-                onChange={(e) => onBody(e.target.value)}
-                placeholder={t.inboxComposePlaceholder}
+          <div className="mt-7 space-y-4 rounded-[24px] bg-white/70 p-4 ring-1 ring-inset ring-zinc-900/[0.04] sm:p-5">
+            <div>
+              <p className="text-[14px] font-semibold text-zinc-900">{t.inboxGmailAppTitle}</p>
+              <p className="mt-1 text-[13px] leading-relaxed text-zinc-500">{t.inboxGmailAppHint}</p>
+            </div>
+            <label className="block">
+              <span className="text-[12px] font-medium text-zinc-500">Client ID</span>
+              <input
+                className="mt-1.5 w-full rounded-2xl bg-zinc-50/90 px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05] transition focus:bg-white focus:ring-2 focus:ring-rose-200/80"
+                value={clientId}
+                onChange={(e) => onClientId(e.target.value)}
+                autoComplete="off"
               />
             </label>
-            <p className="px-4 pb-3 text-[12px] text-ios-secondary">{t.inboxSendHint}</p>
+            <label className="block">
+              <span className="text-[12px] font-medium text-zinc-500">Client secret</span>
+              <input
+                type="password"
+                className="mt-1.5 w-full rounded-2xl bg-zinc-50/90 px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05] transition focus:bg-white focus:ring-2 focus:ring-rose-200/80"
+                value={clientSecret}
+                onChange={(e) => onClientSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </label>
+            {status?.redirectUrl ? (
+              <div className="rounded-2xl bg-sky-50/70 px-3.5 py-3 ring-1 ring-inset ring-sky-100">
+                <p className="text-[12px] font-medium text-sky-800">{t.inboxRedirectLabel}</p>
+                <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-sky-950/80">{status.redirectUrl}</p>
+              </div>
+            ) : null}
+            {!ready ? <p className="text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailMissing}</p> : null}
           </div>
-        ) : (
-          <div className="mx-3 mb-4 space-y-3">
-            <div className="rounded-[18px] bg-ios-row px-4 py-3">
-              <p className="text-[12px] font-semibold uppercase tracking-wider text-ios-secondary">{t.inboxEnglishPreview}</p>
-              <p className="mt-2 whitespace-pre-wrap text-[15px] leading-relaxed text-ios-label">{englishPreview}</p>
-            </div>
-            <button type="button" onClick={onEditEnglish} className="inline-flex items-center gap-1 px-1 text-[14px] font-medium text-ios-blue">
-              <ChevronLeft className="h-4 w-4" />
-              {t.inboxEditArabic}
+
+          <div className="mt-5 flex flex-col gap-2.5">
+            <button
+              type="button"
+              onClick={onSave}
+              disabled={saving || !clientId.trim() || !clientSecret.trim()}
+              className="rounded-2xl bg-zinc-900 px-4 py-3.5 text-[15px] font-semibold text-white shadow-[0_14px_30px_-16px_rgba(24,24,27,0.55)] transition enabled:hover:bg-zinc-800 disabled:opacity-40"
+            >
+              {saving ? t.inboxEnriching : t.inboxSaveApp}
+            </button>
+            <button
+              type="button"
+              onClick={onConnect}
+              disabled={connecting || !ready}
+              className="ios-liquid-track rounded-2xl px-4 py-3.5 text-[15px] font-semibold text-rose-600 transition enabled:hover:bg-white/80 disabled:opacity-40"
+            >
+              {connecting ? t.inboxEnriching : t.inboxConnectGmail}
+            </button>
+            <button
+              type="button"
+              onClick={onDemo}
+              disabled={demoPending}
+              className="rounded-2xl px-4 py-2.5 text-[14px] font-medium text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-700 disabled:opacity-40"
+            >
+              {t.inboxConnectDemo}
             </button>
           </div>
-        )}
+        </div>
       </div>
     </div>
   );
@@ -528,10 +1292,10 @@ function ComposeSheet({
 
 function Field({ label, value, onChange, placeholder }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string }) {
   return (
-    <label className="flex items-center gap-3 px-4 py-3">
-      <span className="w-16 shrink-0 text-[15px] text-ios-secondary">{label}</span>
+    <label className="flex items-center gap-3 border-b border-zinc-900/[0.06] py-3">
+      <span className="w-14 shrink-0 text-[13px] text-zinc-500">{label}</span>
       <input
-        className="min-w-0 flex-1 bg-transparent text-[16px] text-ios-label outline-none placeholder:text-ios-tertiary"
+        className="min-w-0 flex-1 bg-transparent text-[15px] text-zinc-900 outline-none placeholder:text-zinc-400"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
@@ -540,17 +1304,25 @@ function Field({ label, value, onChange, placeholder }: { label: string; value: 
   );
 }
 
-function IconBtn({ children, onClick, disabled, aria, tone }: { children: React.ReactNode; onClick: () => void; disabled?: boolean; aria: string; tone?: "blue" }) {
+function ToolbarBtn({
+  children,
+  onClick,
+  disabled,
+  label,
+}: {
+  children: React.ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  label: string;
+}) {
   return (
     <button
       type="button"
-      aria-label={aria}
+      aria-label={label}
+      title={label}
       disabled={disabled}
       onClick={onClick}
-      className={cn(
-        "flex h-10 w-10 items-center justify-center rounded-full bg-ios-row text-ios-blue shadow-[0_1px_0_rgba(0,0,0,0.04)] disabled:opacity-40",
-        tone === "blue" && "bg-ios-blue text-white",
-      )}
+      className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-zinc-100 disabled:opacity-40"
     >
       {children}
     </button>
@@ -559,9 +1331,15 @@ function IconBtn({ children, onClick, disabled, aria, tone }: { children: React.
 
 function EmptyDetail({ t }: { t: Messages }) {
   return (
-    <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center">
-      <Inbox className="h-10 w-10 text-ios-tertiary" strokeWidth={1.4} />
-      <p className="mt-3 text-[15px] text-ios-secondary">{t.inboxEmpty}</p>
-    </div>
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      className="flex h-full min-h-[320px] flex-col items-center justify-center gap-3 text-center"
+    >
+      <span className="flex h-14 w-14 items-center justify-center rounded-[22px] bg-zinc-100 text-zinc-400">
+        <Mail className="h-6 w-6" strokeWidth={1.7} />
+      </span>
+      <p className="text-[14px] text-zinc-500">{t.inboxEmpty}</p>
+    </motion.div>
   );
 }
