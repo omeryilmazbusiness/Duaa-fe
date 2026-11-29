@@ -149,9 +149,15 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const [dateOpen, setDateOpen] = useState(false);
   const [page, setPage] = useState(0);
 
+  const statusQ = useQuery({
+    queryKey: qk.inboxStatus(wid),
+    queryFn: () => kernel.getInboxStatus(wid),
+    staleTime: 20_000,
+  });
   const inbox = useQuery({
     queryKey: qk.inbox(wid),
     queryFn: () => kernel.listInbox(wid),
+    enabled: Boolean(statusQ.data?.connected),
     staleTime: 20_000,
   });
 
@@ -164,11 +170,12 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     params.delete("gmail");
     const next = `${window.location.pathname}?${params.toString()}`.replace(/\?$/, "");
     window.history.replaceState({}, "", next);
+    void qc.invalidateQueries({ queryKey: qk.inboxStatus(wid) });
     void qc.invalidateQueries({ queryKey: qk.inbox(wid) });
   }, [qc, t.inboxConnectError, t.inboxConnectedToast, wid]);
 
+  const status = statusQ.data ?? inbox.data?.status;
   const messages = inbox.data?.messages ?? [];
-  const status = inbox.data?.status;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -208,12 +215,20 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     }
   }, [filtered, selectedId, pageItems]);
 
+  const invalidateInbox = async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: qk.inboxStatus(wid) }),
+      qc.invalidateQueries({ queryKey: qk.inbox(wid) }),
+    ]);
+  };
+
   const saveApp = useMutation({
     mutationFn: () => kernel.saveGmailApp(wid, { clientId, clientSecret }),
-    onSuccess: async () => {
+    onSuccess: async (next) => {
       toast.success(t.inboxAppSaved);
       setClientSecret("");
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      qc.setQueryData(qk.inboxStatus(wid), next);
+      await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
@@ -231,9 +246,10 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
   const connectDemo = useMutation({
     mutationFn: () => kernel.connectInboxDemo(wid),
-    onSuccess: async () => {
+    onSuccess: async (next) => {
       toast.success(t.inboxConnectDemo);
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      qc.setQueryData(qk.inboxStatus(wid), next);
+      await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
@@ -242,6 +258,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     mutationFn: () => kernel.syncInbox(wid),
     onSuccess: (data) => {
       qc.setQueryData(qk.inbox(wid), data);
+      if (data.status) qc.setQueryData(qk.inboxStatus(wid), data.status);
       toast.success(t.inboxSync);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
@@ -251,7 +268,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     mutationFn: () => kernel.disconnectInbox(wid),
     onSuccess: async () => {
       setSelectedId(null);
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
@@ -259,7 +276,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const enrich = useMutation({
     mutationFn: (id: string) => kernel.enrichInboxMessage(wid, id),
     onSuccess: async (msg) => {
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      await invalidateInbox();
       setSelectedId(msg.id);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
@@ -268,7 +285,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const flag = useMutation({
     mutationFn: ({ id, flagged }: { id: string; flagged: boolean }) => kernel.flagInboxMessage(wid, id, flagged),
     onSuccess: async (msg) => {
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      await invalidateInbox();
       setSelectedId(msg.id);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
@@ -297,15 +314,33 @@ export function InboxTab({ session }: { session: SessionPayload }) {
       setTo("");
       setSubject("");
       setBody("");
-      await qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+      await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
 
-  if (inbox.isLoading) {
+  if (statusQ.isLoading) {
     return (
       <div className="flex min-h-[50vh] items-center justify-center">
         <Loader2 className="h-6 w-6 animate-spin text-zinc-400" />
+      </div>
+    );
+  }
+
+  if (statusQ.isError) {
+    return (
+      <div className="mx-auto flex min-h-[40vh] max-w-md flex-col items-center justify-center gap-3 px-4 text-center">
+        <p className="text-[15px] font-medium text-zinc-800">{t.errorTitle}</p>
+        <p className="text-[13px] text-zinc-500">
+          {statusQ.error instanceof Error ? statusQ.error.message : t.inboxConnectError}
+        </p>
+        <button
+          type="button"
+          onClick={() => void statusQ.refetch()}
+          className="rounded-2xl bg-zinc-900 px-4 py-2.5 text-[14px] font-semibold text-white"
+        >
+          {t.inboxSync}
+        </button>
       </div>
     );
   }
@@ -326,6 +361,42 @@ export function InboxTab({ session }: { session: SessionPayload }) {
         onConnect={() => connectGmail.mutate()}
         onDemo={() => connectDemo.mutate()}
       />
+    );
+  }
+
+  if (inbox.isLoading) {
+    return (
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-zinc-400" />
+      </div>
+    );
+  }
+
+  if (inbox.isError) {
+    return (
+      <div className="mx-auto flex min-h-[40vh] max-w-lg flex-col items-center justify-center gap-3 px-4 text-center">
+        <p className="text-[15px] font-medium text-zinc-800">{t.inboxConnectedAs.replace("{email}", status.email || "—")}</p>
+        <p className="text-[13px] text-zinc-500">
+          {inbox.error instanceof Error ? inbox.error.message : t.errorTitle}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => void inbox.refetch()}
+            className="rounded-2xl bg-zinc-900 px-4 py-2.5 text-[14px] font-semibold text-white"
+          >
+            {t.inboxSync}
+          </button>
+          <button
+            type="button"
+            onClick={() => sync.mutate()}
+            disabled={sync.isPending}
+            className="rounded-2xl px-4 py-2.5 text-[14px] font-medium text-zinc-600 ring-1 ring-inset ring-zinc-200"
+          >
+            {sync.isPending ? t.inboxEnriching : t.inboxSync}
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -1213,6 +1284,7 @@ function ConnectPane({
   onDemo: () => void;
 }) {
   const ready = Boolean(status?.gmailReady || status?.hasAppCredentials);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   return (
     <div className="mx-auto max-w-lg py-4" data-testid="inbox-connect">
       <div className="relative overflow-hidden rounded-[32px] bg-gradient-to-br from-rose-50 via-white to-sky-50 p-[1px] shadow-[0_28px_60px_-36px_rgba(15,23,42,0.45)]">
@@ -1225,56 +1297,16 @@ function ConnectPane({
             </div>
           </div>
 
-          <div className="mt-7 space-y-4 rounded-[24px] bg-white/70 p-4 ring-1 ring-inset ring-zinc-900/[0.04] sm:p-5">
-            <div>
-              <p className="text-[14px] font-semibold text-zinc-900">{t.inboxGmailAppTitle}</p>
-              <p className="mt-1 text-[13px] leading-relaxed text-zinc-500">{t.inboxGmailAppHint}</p>
-            </div>
-            <label className="block">
-              <span className="text-[12px] font-medium text-zinc-500">Client ID</span>
-              <input
-                className="mt-1.5 w-full rounded-2xl bg-zinc-50/90 px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05] transition focus:bg-white focus:ring-2 focus:ring-rose-200/80"
-                value={clientId}
-                onChange={(e) => onClientId(e.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            <label className="block">
-              <span className="text-[12px] font-medium text-zinc-500">Client secret</span>
-              <input
-                type="password"
-                className="mt-1.5 w-full rounded-2xl bg-zinc-50/90 px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05] transition focus:bg-white focus:ring-2 focus:ring-rose-200/80"
-                value={clientSecret}
-                onChange={(e) => onClientSecret(e.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            {status?.redirectUrl ? (
-              <div className="rounded-2xl bg-sky-50/70 px-3.5 py-3 ring-1 ring-inset ring-sky-100">
-                <p className="text-[12px] font-medium text-sky-800">{t.inboxRedirectLabel}</p>
-                <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-sky-950/80">{status.redirectUrl}</p>
-              </div>
-            ) : null}
-            {!ready ? <p className="text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailMissing}</p> : null}
-          </div>
-
-          <div className="mt-5 flex flex-col gap-2.5">
-            <button
-              type="button"
-              onClick={onSave}
-              disabled={saving || !clientId.trim() || !clientSecret.trim()}
-              className="rounded-2xl bg-zinc-900 px-4 py-3.5 text-[15px] font-semibold text-white shadow-[0_14px_30px_-16px_rgba(24,24,27,0.55)] transition enabled:hover:bg-zinc-800 disabled:opacity-40"
-            >
-              {saving ? t.inboxEnriching : t.inboxSaveApp}
-            </button>
+          <div className="mt-7 flex flex-col gap-2.5">
             <button
               type="button"
               onClick={onConnect}
               disabled={connecting || !ready}
-              className="ios-liquid-track rounded-2xl px-4 py-3.5 text-[15px] font-semibold text-rose-600 transition enabled:hover:bg-white/80 disabled:opacity-40"
+              className="rounded-2xl bg-zinc-900 px-4 py-3.5 text-[15px] font-semibold text-white shadow-[0_14px_30px_-16px_rgba(24,24,27,0.55)] transition enabled:hover:bg-zinc-800 disabled:opacity-40"
             >
               {connecting ? t.inboxEnriching : t.inboxConnectGmail}
             </button>
+            {!ready ? <p className="text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailMissing}</p> : null}
             <button
               type="button"
               onClick={onDemo}
@@ -1283,6 +1315,55 @@ function ConnectPane({
             >
               {t.inboxConnectDemo}
             </button>
+          </div>
+
+          <div className="mt-6 border-t border-zinc-100 pt-4">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-500 transition hover:text-zinc-800"
+            >
+              <ChevronDown className={cn("h-3.5 w-3.5 transition", advancedOpen && "rotate-180")} strokeWidth={1.9} />
+              {t.inboxGmailAppTitle}
+            </button>
+            {advancedOpen ? (
+              <div className="mt-3 space-y-3 rounded-[20px] bg-zinc-50/70 p-4">
+                <p className="text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailAppHint}</p>
+                <label className="block">
+                  <span className="text-[12px] font-medium text-zinc-500">Client ID</span>
+                  <input
+                    className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
+                    value={clientId}
+                    onChange={(e) => onClientId(e.target.value)}
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[12px] font-medium text-zinc-500">Client secret</span>
+                  <input
+                    type="password"
+                    className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
+                    value={clientSecret}
+                    onChange={(e) => onClientSecret(e.target.value)}
+                    autoComplete="off"
+                  />
+                </label>
+                {status?.redirectUrl ? (
+                  <div className="rounded-2xl bg-sky-50/70 px-3.5 py-3">
+                    <p className="text-[12px] font-medium text-sky-800">{t.inboxRedirectLabel}</p>
+                    <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-sky-950/80">{status.redirectUrl}</p>
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onSave}
+                  disabled={saving || !clientId.trim() || !clientSecret.trim()}
+                  className="w-full rounded-2xl bg-white px-4 py-3 text-[14px] font-semibold text-zinc-800 ring-1 ring-inset ring-zinc-200 transition enabled:hover:bg-zinc-50 disabled:opacity-40"
+                >
+                  {saving ? t.inboxEnriching : t.inboxSaveApp}
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

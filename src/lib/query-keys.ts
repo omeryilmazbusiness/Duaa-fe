@@ -26,6 +26,7 @@ export const qk = {
   workspaceDocs: (wid: string) => ["workspace", "docs", wid] as const,
   assistantMeetings: (wid: string) => ["assistant", "meetings", wid] as const,
   inbox: (wid: string) => ["inbox", wid] as const,
+  inboxStatus: (wid: string) => ["inbox", "status", wid] as const,
   inboxMessage: (wid: string, id: string) => ["inbox", wid, id] as const,
   publicQR: (token: string) => ["public", "qr", token] as const,
 };
