@@ -34,7 +34,21 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AiMark } from "@/components/assistant/ai-mark";
-import type { InboxCategory, InboxMessage, InboxStatus } from "@/domain/inbox/types";
+import {
+  AUTO_ENRICH_CONCURRENCY,
+  AUTO_ENRICH_PAGE_SIZE,
+  mapPool,
+  mergeEnrichedMessage,
+  selectAutoEnrichTargets,
+} from "@/domain/inbox/auto-enrich";
+import {
+  arabicForwardBody,
+  arabicForwardSubject,
+  arabicQuoteMessage,
+  arabicReplySubject,
+} from "@/domain/inbox/compose-ar";
+import { canStartGmailOAuth } from "@/domain/inbox/tenancy";
+import type { InboxCategory, InboxList, InboxMessage, InboxStatus } from "@/domain/inbox/types";
 import type { SessionPayload } from "@/domain/session/types";
 import type { Messages } from "@/lib/i18n";
 import { kernel } from "@/lib/kernel";
@@ -45,53 +59,9 @@ import { useLocale } from "@/providers/locale-provider";
 type FilterKey = "all" | "unread" | "flagged" | InboxCategory;
 type ComposeMode = "new" | "reply" | "forward";
 
-const PAGE_SIZE = 10;
+const PAGE_SIZE = AUTO_ENRICH_PAGE_SIZE;
+const EMPTY_MESSAGES: InboxMessage[] = [];
 const soft = { type: "spring" as const, stiffness: 380, damping: 32 };
-
-function withSubjectPrefix(subject: string, prefix: "Re:" | "Fwd:"): string {
-  const s = subject.trim();
-  if (!s) return prefix;
-  const escaped = prefix.replace(":", "\\:");
-  if (new RegExp(`^${escaped}\\s*`, "i").test(s)) return s;
-  return `${prefix} ${s}`;
-}
-
-function quoteMessage(message: InboxMessage, locale: string): string {
-  const when = new Intl.DateTimeFormat(locale, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(message.receivedAt));
-  const from = message.fromName
-    ? `${message.fromName} <${message.fromEmail}>`
-    : message.fromEmail || "—";
-  const quoted = (message.bodyText || message.preview || "")
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
-  return `\n\nOn ${when}, ${from} wrote:\n${quoted}`;
-}
-
-function forwardBody(message: InboxMessage, locale: string): string {
-  const when = new Intl.DateTimeFormat(locale, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(message.receivedAt));
-  const from = message.fromName
-    ? `${message.fromName} <${message.fromEmail}>`
-    : message.fromEmail || "—";
-  const to = message.toEmails || "—";
-  return [
-    "",
-    "",
-    "---------- Forwarded message ---------",
-    `From: ${from}`,
-    `Date: ${when}`,
-    `Subject: ${message.subject || "—"}`,
-    `To: ${to}`,
-    "",
-    message.bodyText || message.preview || "",
-  ].join("\n");
-}
 
 function dayKey(iso: string): string {
   const d = new Date(iso);
@@ -198,6 +168,19 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [dateOpen, setDateOpen] = useState(false);
   const [page, setPage] = useState(0);
+  const [enrichingIds, setEnrichingIds] = useState<Set<string>>(() => new Set());
+  const [autoEnrichTotal, setAutoEnrichTotal] = useState(0);
+  const [autoEnrichDone, setAutoEnrichDone] = useState(0);
+  const [enrichEpoch, setEnrichEpoch] = useState(0);
+  const attemptedEnrichRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    attemptedEnrichRef.current = new Set();
+    setEnrichingIds(new Set());
+    setAutoEnrichTotal(0);
+    setAutoEnrichDone(0);
+    setEnrichEpoch((n) => n + 1);
+  }, [wid]);
 
   const statusQ = useQuery({
     queryKey: qk.inboxStatus(wid),
@@ -225,7 +208,60 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   }, [qc, t.inboxConnectError, t.inboxConnectedToast, wid]);
 
   const status = statusQ.data ?? inbox.data?.status;
-  const messages = inbox.data?.messages ?? [];
+  const messages = inbox.data?.messages ?? EMPTY_MESSAGES;
+  // Stable across enrich cache merges so in-flight Arabic jobs are not cancelled.
+  const firstPageKey = useMemo(
+    () => messages.slice(0, AUTO_ENRICH_PAGE_SIZE).map((m) => m.id).join("|"),
+    [messages],
+  );
+
+  // First page opens Arabic-ready: enrich missing translations with bounded concurrency.
+  useEffect(() => {
+    if (!inbox.isSuccess || !firstPageKey) return;
+    const list = qc.getQueryData<InboxList>(qk.inbox(wid));
+    if (!list) return;
+    const targets = selectAutoEnrichTargets(list.messages).filter(
+      (id) => !attemptedEnrichRef.current.has(id),
+    );
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    for (const id of targets) attemptedEnrichRef.current.add(id);
+    setAutoEnrichTotal(targets.length);
+    setAutoEnrichDone(0);
+    setEnrichingIds(new Set(targets));
+
+    void (async () => {
+      await mapPool(
+        targets,
+        AUTO_ENRICH_CONCURRENCY,
+        async (id) => {
+          try {
+            const enriched = await kernel.enrichInboxMessage(wid, id);
+            if (cancelled) return;
+            qc.setQueryData<InboxList>(qk.inbox(wid), (prev) =>
+              prev ? mergeEnrichedMessage(prev, enriched) : prev,
+            );
+          } catch {
+            // Leave the row on original text; GM can retry via Run with AI.
+          } finally {
+            if (cancelled) return;
+            setAutoEnrichDone((n) => n + 1);
+            setEnrichingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(id);
+              return next;
+            });
+          }
+        },
+        () => !cancelled,
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firstPageKey, enrichEpoch, inbox.isSuccess, qc, wid]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -307,8 +343,10 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const sync = useMutation({
     mutationFn: () => kernel.syncInbox(wid),
     onSuccess: (data) => {
+      attemptedEnrichRef.current = new Set();
       qc.setQueryData(qk.inbox(wid), data);
       if (data.status) qc.setQueryData(qk.inboxStatus(wid), data.status);
+      setEnrichEpoch((n) => n + 1);
       toast.success(t.inboxSync);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
@@ -318,18 +356,32 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     mutationFn: () => kernel.disconnectInbox(wid),
     onSuccess: async () => {
       setSelectedId(null);
+      attemptedEnrichRef.current = new Set();
+      setEnrichingIds(new Set());
+      setEnrichEpoch((n) => n + 1);
       await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
 
   const enrich = useMutation({
-    mutationFn: (id: string) => kernel.enrichInboxMessage(wid, id),
-    onSuccess: async (msg) => {
-      await invalidateInbox();
+    mutationFn: (id: string) => {
+      attemptedEnrichRef.current.add(id);
+      setEnrichingIds((prev) => new Set(prev).add(id));
+      return kernel.enrichInboxMessage(wid, id);
+    },
+    onSuccess: (msg) => {
+      qc.setQueryData<InboxList>(qk.inbox(wid), (prev) => (prev ? mergeEnrichedMessage(prev, msg) : prev));
       setSelectedId(msg.id);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+    onSettled: (_data, _err, id) => {
+      setEnrichingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    },
   });
 
   const flag = useMutation({
@@ -375,12 +427,12 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     setEnglishPreview(null);
     if (mode === "reply" && message) {
       setTo(message.fromEmail || "");
-      setSubject(withSubjectPrefix(message.subject, "Re:"));
-      setBody(quoteMessage(message, locale));
+      setSubject(arabicReplySubject(message.subject));
+      setBody(arabicQuoteMessage(message));
     } else if (mode === "forward" && message) {
       setTo("");
-      setSubject(withSubjectPrefix(message.subject, "Fwd:"));
-      setBody(forwardBody(message, locale));
+      setSubject(arabicForwardSubject(message.subject));
+      setBody(arabicForwardBody(message));
     } else {
       setTo("");
       setSubject("");
@@ -419,6 +471,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     return (
       <ConnectPane
         status={status}
+        workspaceName={session.workspace.name}
         t={t}
         clientId={clientId}
         clientSecret={clientSecret}
@@ -433,6 +486,8 @@ export function InboxTab({ session }: { session: SessionPayload }) {
       />
     );
   }
+
+  const autoEnrichPending = enrichingIds.size > 0;
 
   if (inbox.isLoading) {
     return (
@@ -483,8 +538,8 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const activeFilter = filters.find((f) => f.key === filter) ?? filters[0];
 
   return (
-    <div className="-mx-1 min-h-[70vh]" data-testid="inbox-board">
-      <header className="flex flex-wrap items-end justify-between gap-3 px-1 pb-5 pt-1">
+    <div className="-mx-1 flex min-h-0 flex-col" data-testid="inbox-board">
+      <header className="flex shrink-0 flex-wrap items-end justify-between gap-3 px-1 pb-5 pt-1">
         <div className="min-w-0">
           <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">{t.inboxTitle}</h1>
           <p className="mt-0.5 truncate text-[13px] text-zinc-500">
@@ -508,8 +563,11 @@ export function InboxTab({ session }: { session: SessionPayload }) {
         </div>
       </header>
 
-      <motion.div layout className="grid min-h-[62vh] gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)] lg:gap-5">
-        <aside className="flex min-h-[40vh] flex-col rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)]">
+      <motion.div
+        layout
+        className="grid h-[min(68vh,720px)] min-h-[420px] gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)] lg:gap-5"
+      >
+        <aside className="flex min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)]">
           <div className="relative z-20 flex items-center gap-1.5 border-b border-zinc-100 px-3.5 py-3">
             <label className="flex min-w-0 flex-1 items-center gap-2">
               <Search className="h-4 w-4 shrink-0 text-zinc-400" />
@@ -553,12 +611,38 @@ export function InboxTab({ session }: { session: SessionPayload }) {
             />
           </div>
 
+          {autoEnrichPending ? (
+            <div
+              className="duaa-ai-ring mx-2.5 mt-2 rounded-[14px] p-[1px]"
+              data-testid="inbox-ai-generating"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="flex items-center gap-2 rounded-[13px] bg-gradient-to-r from-violet-50/95 via-white to-sky-50/90 px-3 py-2">
+                <span className="duaa-ai-orb inline-flex h-6 w-6 items-center justify-center rounded-full text-white">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="duaa-ai-text truncate text-[12.5px] font-semibold tracking-[0.02em]">
+                    {t.inboxAiGenerating}
+                  </p>
+                  <p className="truncate text-[11px] text-zinc-500">
+                    {t.inboxAiGeneratingProgress
+                      .replace("{done}", String(autoEnrichDone))
+                      .replace("{total}", String(autoEnrichTotal))}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <ul className="flex-1 overflow-y-auto px-1.5 py-1.5" data-testid="inbox-list">
             {pageItems.length === 0 ? (
               <li className="px-3 py-12 text-center text-[14px] text-zinc-500">{t.inboxNoResults}</li>
             ) : (
               pageItems.map((m) => {
                 const active = selected?.id === m.id;
+                const rowEnriching = enrichingIds.has(m.id);
                 return (
                   <motion.li
                     key={m.id}
@@ -605,13 +689,20 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                               <span className="shrink-0 text-[11px] text-zinc-400">{formatWhen(m.receivedAt, locale)}</span>
                             </span>
                             <span className="mt-0.5 block truncate text-[13px] text-zinc-800">{m.subject || "—"}</span>
-                            <span
-                              className="mt-0.5 block line-clamp-2 text-[12px] leading-snug text-zinc-500"
-                              dir={m.summaryAr ? "rtl" : undefined}
-                              lang={m.summaryAr ? "ar" : undefined}
-                            >
-                              {m.summaryAr || m.preview}
-                            </span>
+                            {rowEnriching && !m.summaryAr ? (
+                              <span className="mt-1 flex items-center gap-1.5 text-[12px] text-zinc-400">
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                {t.inboxAiGenerating}
+                              </span>
+                            ) : (
+                              <span
+                                className="mt-0.5 block line-clamp-2 text-[12px] leading-snug text-zinc-500"
+                                dir={m.summaryAr ? "rtl" : undefined}
+                                lang={m.summaryAr ? "ar" : undefined}
+                              >
+                                {m.summaryAr || m.preview}
+                              </span>
+                            )}
                           </span>
                         </span>
                       </button>
@@ -655,32 +746,34 @@ export function InboxTab({ session }: { session: SessionPayload }) {
         </aside>
 
         <section
-          className="min-h-[420px] rounded-[24px] border border-zinc-200/70 bg-white px-4 py-4 shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] sm:px-6 sm:py-5"
+          className="flex min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white px-4 py-4 shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] sm:px-6 sm:py-5"
           data-testid="inbox-detail"
         >
-          <AnimatePresence mode="wait">
-            {!selected ? (
-              <EmptyDetail key="empty" t={t} />
-            ) : (
-              <Detail
-                key={selected.id}
-                message={selected}
-                t={t}
-                locale={locale}
-                enriching={enrich.isPending}
-                flagging={flag.isPending}
-                reduce={!!reduce}
-                onEnrich={() => enrich.mutate(selected.id)}
-                onFlag={() => flag.mutate({ id: selected.id, flagged: !selected.isFlagged })}
-                onReply={() => openCompose("reply", selected)}
-                onForward={() => openCompose("forward", selected)}
-              />
-            )}
-          </AnimatePresence>
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <AnimatePresence mode="wait">
+              {!selected ? (
+                <EmptyDetail key="empty" t={t} />
+              ) : (
+                <Detail
+                  key={selected.id}
+                  message={selected}
+                  t={t}
+                  locale={locale}
+                  enriching={enrichingIds.has(selected.id)}
+                  flagging={flag.isPending}
+                  reduce={!!reduce}
+                  onEnrich={() => enrich.mutate(selected.id)}
+                  onFlag={() => flag.mutate({ id: selected.id, flagged: !selected.isFlagged })}
+                  onReply={() => openCompose("reply", selected)}
+                  onForward={() => openCompose("forward", selected)}
+                />
+              )}
+            </AnimatePresence>
+          </div>
         </section>
       </motion.div>
 
-      <div className="mt-3 flex items-center justify-between px-1">
+      <div className="mt-3 flex shrink-0 items-center justify-between px-1">
         <button
           type="button"
           onClick={() => disconnect.mutate()}
@@ -752,17 +845,27 @@ function Detail({
   onReply: () => void;
   onForward: () => void;
 }) {
+  const [showOriginal, setShowOriginal] = useState(false);
   const cat = categoryLabel(message.category, t);
   const CatIcon = message.category && message.category in FILTER_ICON ? FILTER_ICON[message.category as keyof typeof FILTER_ICON] : Mail;
+  const hasArabicSummary = Boolean(message.summaryAr.trim());
+  const hasArabicBody = Boolean(message.bodyAr.trim());
+  const hasArabic = hasArabicSummary || hasArabicBody;
+  const waitingForArabic = enriching && !hasArabic;
+
+  useEffect(() => {
+    setShowOriginal(false);
+  }, [message.id]);
+
   return (
     <motion.article
       initial={reduce ? false : { opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       exit={reduce ? undefined : { opacity: 0, y: -6 }}
       transition={soft}
-      className="flex h-full flex-col"
+      className="flex h-full min-h-0 flex-col overflow-hidden"
     >
-      <header className="pb-5 pt-1 lg:pt-2">
+      <header className="shrink-0 pb-4 pt-1 lg:pt-2">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <h2 className="text-[22px] font-semibold leading-snug tracking-tight text-zinc-950">
@@ -787,21 +890,22 @@ function Detail({
               {message.hasAttachments ? (
                 <span className="inline-flex items-center gap-1.5">
                   <Paperclip className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.8} />
-                  Attachment
+                  {t.inboxAttachment}
                 </span>
               ) : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
             <button
               type="button"
               aria-label={t.inboxReply}
               title={t.inboxReply}
               onClick={onReply}
               data-testid="inbox-reply"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-900"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900"
             >
               <Reply className="h-4 w-4" strokeWidth={1.8} />
+              <span>{t.inboxReply}</span>
             </button>
             <button
               type="button"
@@ -809,9 +913,10 @@ function Detail({
               title={t.inboxForward}
               onClick={onForward}
               data-testid="inbox-forward"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-900"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900"
             >
               <Forward className="h-4 w-4" strokeWidth={1.8} />
+              <span>{t.inboxForward}</span>
             </button>
             <button
               type="button"
@@ -839,32 +944,64 @@ function Detail({
         </div>
       </header>
 
-      <div className="flex-1 space-y-4 overflow-y-auto pb-2">
-        {message.summaryAr || message.summary ? (
-          <ContentFrame icon={Sparkles} label={t.inboxAiSummary} tone="ai">
-            {message.summaryAr ? (
-              <p className="text-[17px] leading-[1.65] text-zinc-900" dir="rtl" lang="ar">
-                {message.summaryAr}
-              </p>
-            ) : null}
-            {message.summaryAr && message.summary ? <div className="my-3 h-px bg-gradient-to-r from-violet-200/70 via-sky-200/70 to-fuchsia-200/70" /> : null}
-            {message.summary ? (
-              <p className={cn("text-[15px] leading-relaxed text-zinc-600", message.summaryAr && "mt-0")}>{message.summary}</p>
-            ) : null}
-          </ContentFrame>
-        ) : null}
-
-        {message.bodyAr ? (
-          <ContentFrame icon={Languages} label={t.inboxArabic} labelDir="ltr">
-            <div dir="rtl" lang="ar">
-              <p className="whitespace-pre-wrap text-[16px] leading-[1.75] text-zinc-900">{message.bodyAr}</p>
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain pb-2 pe-0.5">
+        {waitingForArabic ? (
+          <ContentFrame icon={Sparkles} label={t.inboxAiGenerating} tone="ai">
+            <div className="flex items-center gap-2.5 text-[16px] text-zinc-500" data-testid="inbox-detail-ai-generating">
+              <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
+              {t.inboxEnriching}
             </div>
           </ContentFrame>
         ) : null}
 
-        <ContentFrame icon={Mail} label={t.inboxOriginalMail}>
-          <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-zinc-700">{message.bodyText}</p>
-        </ContentFrame>
+        {hasArabicSummary ? (
+          <ContentFrame icon={Sparkles} label={t.inboxAiSummary} tone="ai">
+            <p
+              className="text-[22px] font-medium leading-[1.7] tracking-[-0.01em] text-zinc-950 sm:text-[24px] sm:leading-[1.65]"
+              dir="rtl"
+              lang="ar"
+            >
+              {message.summaryAr}
+            </p>
+          </ContentFrame>
+        ) : null}
+
+        {hasArabicBody ? (
+          <ContentFrame icon={Languages} label={t.inboxArabic} labelDir="ltr" tone="reading">
+            <div dir="rtl" lang="ar">
+              <p className="whitespace-pre-wrap text-[19px] font-normal leading-[1.85] text-zinc-800 sm:text-[20px] sm:leading-[1.9]">
+                {message.bodyAr}
+              </p>
+            </div>
+          </ContentFrame>
+        ) : null}
+
+        {!hasArabic && !waitingForArabic && message.bodyText ? (
+          <ContentFrame icon={Mail} label={t.inboxOriginalMail} tone="reading">
+            <p className="whitespace-pre-wrap text-[17px] leading-[1.75] text-zinc-700">{message.bodyText}</p>
+          </ContentFrame>
+        ) : null}
+
+        {hasArabic && message.bodyText ? (
+          <div className="w-full pt-1">
+            <button
+              type="button"
+              onClick={() => setShowOriginal((v) => !v)}
+              data-testid="inbox-toggle-original"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-zinc-500 transition hover:bg-zinc-100/80 hover:text-zinc-800"
+            >
+              <Mail className="h-3.5 w-3.5" strokeWidth={1.8} />
+              {showOriginal ? t.inboxHideOriginal : t.inboxShowOriginal}
+            </button>
+            {showOriginal ? (
+              <div className="mt-3">
+                <ContentFrame icon={Mail} label={t.inboxOriginalMail} tone="muted">
+                  <p className="whitespace-pre-wrap text-[15px] leading-[1.7] text-zinc-600">{message.bodyText}</p>
+                </ContentFrame>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </motion.article>
   );
@@ -880,27 +1017,49 @@ function ContentFrame({
   icon: LucideIcon;
   label: string;
   labelDir?: "ltr" | "rtl";
-  tone?: "plain" | "ai";
+  tone?: "plain" | "ai" | "reading" | "muted";
   children: React.ReactNode;
 }) {
   if (tone === "ai") {
     return (
-      <section className="duaa-ai-ring max-w-3xl rounded-[22px] p-[1.5px] shadow-[0_18px_40px_-28px_rgba(124,58,237,0.35)]">
-        <div className="rounded-[20.5px] bg-gradient-to-br from-violet-50/90 via-white to-sky-50/80 px-4 py-3.5 sm:px-5 sm:py-4">
-          <p className="mb-2.5 inline-flex items-center gap-1.5 text-[12px] font-semibold" dir={labelDir}>
-            <span className="duaa-ai-orb inline-flex h-5 w-5 items-center justify-center rounded-full text-white">
+      <section className="duaa-ai-ring w-full rounded-[24px] p-[1.5px] shadow-[0_20px_48px_-32px_rgba(124,58,237,0.4)]">
+        <div className="rounded-[22.5px] bg-gradient-to-br from-violet-50/95 via-white to-sky-50/90 px-5 py-5 sm:px-6 sm:py-6">
+          <p className="mb-3.5 inline-flex items-center gap-2" dir={labelDir}>
+            <span className="duaa-ai-orb inline-flex h-6 w-6 items-center justify-center rounded-full text-white shadow-sm shadow-violet-500/25">
               <Icon className="h-3 w-3" strokeWidth={2} />
             </span>
-            <span className="duaa-ai-text tracking-[0.02em]">{label}</span>
+            <span className="duaa-ai-text text-[12px] font-semibold tracking-[0.08em]">{label}</span>
           </p>
           {children}
         </div>
       </section>
     );
   }
+  if (tone === "reading") {
+    return (
+      <section className="w-full rounded-[22px] border border-zinc-200/60 bg-white px-5 py-5 sm:px-7 sm:py-7">
+        <p className="mb-4 inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-400" dir={labelDir}>
+          <Icon className="h-3.5 w-3.5" strokeWidth={1.7} />
+          {label}
+        </p>
+        {children}
+      </section>
+    );
+  }
+  if (tone === "muted") {
+    return (
+      <section className="w-full rounded-[18px] border border-zinc-100 bg-zinc-50/50 px-5 py-4 sm:px-6 sm:py-5">
+        <p className="mb-3 inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-400" dir={labelDir}>
+          <Icon className="h-3.5 w-3.5" strokeWidth={1.7} />
+          {label}
+        </p>
+        {children}
+      </section>
+    );
+  }
   return (
-    <section className="max-w-3xl rounded-[20px] border border-zinc-200/70 bg-zinc-50/40 px-4 py-3.5 sm:px-5 sm:py-4">
-      <p className="mb-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-500" dir={labelDir}>
+    <section className="w-full rounded-[20px] border border-zinc-200/70 bg-zinc-50/40 px-5 py-4 sm:px-6 sm:py-5">
+      <p className="mb-3 inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-500" dir={labelDir}>
         <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
         {label}
       </p>
@@ -1325,12 +1484,13 @@ function ComposeSheet({
         {!englishPreview ? (
           <div className="flex min-h-0 flex-1 flex-col px-5 pb-5 sm:px-6">
             <Field label={t.inboxTo} value={to} onChange={onTo} placeholder="guest@example.com" />
-            <Field label={t.inboxSubject} value={subject} onChange={onSubject} />
+            <Field label={t.inboxSubject} value={subject} onChange={onSubject} dir="rtl" />
             <label className="mt-2 flex min-h-0 flex-1 flex-col">
               <span className="text-[12px] font-medium text-zinc-500">{t.inboxBody}</span>
               <textarea
                 className="mt-2 min-h-[280px] flex-1 resize-none rounded-2xl bg-zinc-50/90 px-4 py-3 text-[15px] leading-relaxed text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.04] focus:bg-white sm:min-h-[360px]"
-                dir="auto"
+                dir="rtl"
+                lang="ar"
                 value={body}
                 onChange={(e) => onBody(e.target.value)}
                 placeholder={t.inboxComposePlaceholder}
@@ -1375,6 +1535,7 @@ function ComposeSheet({
 
 function ConnectPane({
   status,
+  workspaceName,
   t,
   clientId,
   clientSecret,
@@ -1388,6 +1549,7 @@ function ConnectPane({
   onDemo,
 }: {
   status?: InboxStatus;
+  workspaceName: string;
   t: Messages;
   clientId: string;
   clientSecret: string;
@@ -1400,8 +1562,10 @@ function ConnectPane({
   onConnect: () => void;
   onDemo: () => void;
 }) {
-  const ready = Boolean(status?.gmailReady || status?.hasAppCredentials);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const ready = canStartGmailOAuth(status);
+  const title = workspaceName.trim()
+    ? t.inboxConnectTitleFor.replace("{name}", workspaceName)
+    : t.inboxConnectTitle;
   return (
     <div className="mx-auto max-w-lg py-4" data-testid="inbox-connect">
       <div className="relative overflow-hidden rounded-[32px] bg-gradient-to-br from-rose-50 via-white to-sky-50 p-[1px] shadow-[0_28px_60px_-36px_rgba(15,23,42,0.45)]">
@@ -1409,8 +1573,9 @@ function ConnectPane({
           <div className="flex flex-col items-start gap-4">
             <GmailMark />
             <div>
-              <h1 className="text-[28px] font-semibold tracking-tight text-zinc-950">{t.inboxConnectTitle}</h1>
+              <h1 className="text-[28px] font-semibold tracking-tight text-zinc-950">{title}</h1>
               <p className="mt-2 text-[14px] leading-relaxed text-zinc-500">{t.inboxConnectBody}</p>
+              <p className="mt-2 text-[12.5px] leading-relaxed text-zinc-500">{t.inboxTenantIsolation}</p>
             </div>
           </div>
 
@@ -1434,53 +1599,44 @@ function ConnectPane({
             </button>
           </div>
 
-          <div className="mt-6 border-t border-zinc-100 pt-4">
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-500 transition hover:text-zinc-800"
-            >
-              <ChevronDown className={cn("h-3.5 w-3.5 transition", advancedOpen && "rotate-180")} strokeWidth={1.9} />
-              {t.inboxGmailAppTitle}
-            </button>
-            {advancedOpen ? (
-              <div className="mt-3 space-y-3 rounded-[20px] bg-zinc-50/70 p-4">
-                <p className="text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailAppHint}</p>
-                <label className="block">
-                  <span className="text-[12px] font-medium text-zinc-500">Client ID</span>
-                  <input
-                    className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
-                    value={clientId}
-                    onChange={(e) => onClientId(e.target.value)}
-                    autoComplete="off"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[12px] font-medium text-zinc-500">Client secret</span>
-                  <input
-                    type="password"
-                    className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
-                    value={clientSecret}
-                    onChange={(e) => onClientSecret(e.target.value)}
-                    autoComplete="off"
-                  />
-                </label>
-                {status?.redirectUrl ? (
-                  <div className="rounded-2xl bg-sky-50/70 px-3.5 py-3">
-                    <p className="text-[12px] font-medium text-sky-800">{t.inboxRedirectLabel}</p>
-                    <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-sky-950/80">{status.redirectUrl}</p>
-                  </div>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={onSave}
-                  disabled={saving || !clientId.trim() || !clientSecret.trim()}
-                  className="w-full rounded-2xl bg-white px-4 py-3 text-[14px] font-semibold text-zinc-800 ring-1 ring-inset ring-zinc-200 transition enabled:hover:bg-zinc-50 disabled:opacity-40"
-                >
-                  {saving ? t.inboxEnriching : t.inboxSaveApp}
-                </button>
+          <div className="mt-6 space-y-3 rounded-[20px] border border-zinc-100 bg-zinc-50/70 p-4" data-testid="inbox-gmail-app">
+            <div>
+              <p className="text-[13px] font-semibold text-zinc-900">{t.inboxGmailAppTitle}</p>
+              <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-500">{t.inboxGmailAppHint}</p>
+            </div>
+            <label className="block">
+              <span className="text-[12px] font-medium text-zinc-500">Client ID</span>
+              <input
+                className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
+                value={clientId}
+                onChange={(e) => onClientId(e.target.value)}
+                autoComplete="off"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[12px] font-medium text-zinc-500">Client secret</span>
+              <input
+                type="password"
+                className="mt-1.5 w-full rounded-2xl bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 outline-none ring-1 ring-inset ring-zinc-900/[0.05]"
+                value={clientSecret}
+                onChange={(e) => onClientSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </label>
+            {status?.redirectUrl ? (
+              <div className="rounded-2xl bg-sky-50/70 px-3.5 py-3">
+                <p className="text-[12px] font-medium text-sky-800">{t.inboxRedirectLabel}</p>
+                <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-sky-950/80">{status.redirectUrl}</p>
               </div>
             ) : null}
+            <button
+              type="button"
+              onClick={onSave}
+              disabled={saving || !clientId.trim() || !clientSecret.trim()}
+              className="w-full rounded-2xl bg-white px-4 py-3 text-[14px] font-semibold text-zinc-800 ring-1 ring-inset ring-zinc-200 transition enabled:hover:bg-zinc-50 disabled:opacity-40"
+            >
+              {saving ? t.inboxEnriching : t.inboxSaveApp}
+            </button>
           </div>
         </div>
       </div>
@@ -1488,12 +1644,25 @@ function ConnectPane({
   );
 }
 
-function Field({ label, value, onChange, placeholder }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string }) {
+function Field({
+  label,
+  value,
+  onChange,
+  placeholder,
+  dir,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  dir?: "ltr" | "rtl" | "auto";
+}) {
   return (
     <label className="flex items-center gap-3 border-b border-zinc-900/[0.06] py-3">
       <span className="w-14 shrink-0 text-[13px] text-zinc-500">{label}</span>
       <input
         className="min-w-0 flex-1 bg-transparent text-[15px] text-zinc-900 outline-none placeholder:text-zinc-400"
+        dir={dir}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
@@ -1532,7 +1701,7 @@ function EmptyDetail({ t }: { t: Messages }) {
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      className="flex h-full min-h-[320px] flex-col items-center justify-center gap-3 text-center"
+      className="flex h-full min-h-0 flex-col items-center justify-center gap-3 text-center"
     >
       <span className="flex h-14 w-14 items-center justify-center rounded-[22px] bg-zinc-100 text-zinc-400">
         <Mail className="h-6 w-6" strokeWidth={1.7} />
