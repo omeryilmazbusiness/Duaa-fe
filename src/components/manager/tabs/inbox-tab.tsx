@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AiMark } from "@/components/assistant/ai-mark";
 import type { InboxCategory, InboxMessage, InboxStatus } from "@/domain/inbox/types";
@@ -622,33 +623,38 @@ export function InboxTab({ session }: { session: SessionPayload }) {
         </button>
       </div>
 
-      <AnimatePresence>
-        {composeOpen ? (
-          <ComposeSheet
-            t={t}
-            to={to}
-            subject={subject}
-            body={body}
-            englishPreview={englishPreview}
-            converting={convert.isPending}
-            sending={send.isPending}
-            reduce={!!reduce}
-            onTo={setTo}
-            onSubject={setSubject}
-            onBody={(v) => {
-              setBody(v);
-              if (englishPreview) setEnglishPreview(null);
-            }}
-            onClose={() => {
-              setComposeOpen(false);
-              setEnglishPreview(null);
-            }}
-            onConvert={() => convert.mutate()}
-            onEditDraft={() => setEnglishPreview(null)}
-            onConfirmSend={() => send.mutate(englishPreview || body)}
-          />
-        ) : null}
-      </AnimatePresence>
+      {typeof document !== "undefined"
+        ? createPortal(
+            <AnimatePresence>
+              {composeOpen ? (
+                <ComposeSheet
+                  t={t}
+                  to={to}
+                  subject={subject}
+                  body={body}
+                  englishPreview={englishPreview}
+                  converting={convert.isPending}
+                  sending={send.isPending}
+                  reduce={!!reduce}
+                  onTo={setTo}
+                  onSubject={setSubject}
+                  onBody={(v) => {
+                    setBody(v);
+                    if (englishPreview) setEnglishPreview(null);
+                  }}
+                  onClose={() => {
+                    setComposeOpen(false);
+                    setEnglishPreview(null);
+                  }}
+                  onConvert={() => convert.mutate()}
+                  onEditDraft={() => setEnglishPreview(null)}
+                  onConfirmSend={() => send.mutate(englishPreview || body)}
+                />
+              ) : null}
+            </AnimatePresence>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
@@ -1168,11 +1174,20 @@ function ComposeSheet({
   onConfirmSend: () => void;
 }) {
   const canConvert = Boolean(body.trim() && to.trim() && subject.trim());
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <motion.div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-zinc-950/30 p-3 backdrop-blur-md sm:items-center sm:p-6"
+      className="fixed inset-0 z-[80] flex items-end justify-center bg-zinc-950/30 p-3 backdrop-blur-md sm:items-center sm:p-6"
       role="dialog"
-      aria-modal
+      aria-modal="true"
+      aria-label={t.inboxNewEmail}
+      data-testid="inbox-compose"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
