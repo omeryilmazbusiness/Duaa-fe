@@ -1,6 +1,7 @@
 "use client";
 
 import { motion, useReducedMotion } from "framer-motion";
+import { Settings } from "lucide-react";
 import type { ManagerTab } from "@/domain/catalog";
 import { navForTabs } from "@/lib/nav";
 import { PILL_SPRING, PRESS_SOFT } from "@/lib/motion";
@@ -10,18 +11,24 @@ import { TONE_FG, TONE_LIQUID } from "@/theme/tones";
 
 /**
  * Compact left-aligned mobile tab strip — soft glass, icon-forward.
- * Does not span the full viewport width.
+ * Carries the primary manager destinations (formerly drawer items).
  */
 export function ManagerAnimatedTabs({
   tabs,
   active,
   badges,
   onChange,
+  settingsLabel,
+  settingsActive,
+  onSettings,
 }: {
   tabs: readonly ManagerTab[];
   active: ManagerTab | "";
   badges: Partial<Record<ManagerTab, number>>;
   onChange: (tab: ManagerTab) => void;
+  settingsLabel?: string;
+  settingsActive?: boolean;
+  onSettings?: () => void;
 }) {
   const { t } = useLocale();
   const reduce = useReducedMotion();
@@ -34,7 +41,7 @@ export function ManagerAnimatedTabs({
       role="tablist"
     >
       {items.map((tab) => {
-        const isActive = active === tab.id;
+        const isActive = !settingsActive && active === tab.id;
         const Icon = tab.icon;
         const count = badges[tab.id] ?? 0;
         return (
@@ -49,7 +56,7 @@ export function ManagerAnimatedTabs({
             whileHover={reduce ? undefined : { scale: 1.04 }}
             whileTap={reduce ? undefined : PRESS_SOFT.whileTap}
             transition={PRESS_SOFT.transition}
-            className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[11px] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/10"
+            className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/10"
           >
             {isActive ? (
               <motion.span
@@ -77,6 +84,32 @@ export function ManagerAnimatedTabs({
           </motion.button>
         );
       })}
+      {onSettings ? (
+        <motion.button
+          type="button"
+          role="tab"
+          aria-selected={!!settingsActive}
+          aria-label={settingsLabel ?? t.settings}
+          title={settingsLabel ?? t.settings}
+          onClick={onSettings}
+          whileHover={reduce ? undefined : { scale: 1.04 }}
+          whileTap={reduce ? undefined : PRESS_SOFT.whileTap}
+          transition={PRESS_SOFT.transition}
+          className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/10"
+        >
+          {settingsActive ? (
+            <motion.span
+              layoutId="manager-tab-liquid"
+              className="ios-liquid-pill absolute inset-0 rounded-[11px] bg-zinc-900/10"
+              transition={reduce ? { duration: 0.01 } : PILL_SPRING}
+            />
+          ) : null}
+          <Settings
+            className={cn("relative z-10 h-[17px] w-[17px]", settingsActive ? "text-zinc-900" : "text-zinc-700/70")}
+            strokeWidth={settingsActive ? 2.15 : 1.85}
+          />
+        </motion.button>
+      ) : null}
     </div>
   );
 }

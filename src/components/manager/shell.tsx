@@ -4,6 +4,8 @@ import { Loader2 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ManagerTab } from "@/domain/catalog";
+import { parseInboxFolder } from "@/domain/inbox/folder";
+import type { InboxFolder } from "@/domain/inbox/types";
 import { resolveActiveTab, managerGuard, postLoginPath } from "@/domain/staff-scope";
 import { useSwitchBusiness } from "@/components/manager/use-switch-business";
 import { readSetupLater, setupPath } from "@/domain/cafe/setup";
@@ -63,6 +65,7 @@ export function ManagerShell({ slug }: { slug: string }) {
   const urlSettings = params.get("view") === "settings";
   const settingsPane = parseSettingsPane(params.get("pane"));
   const urlTab = urlSettings ? "" : resolveActiveTab(params.get("tab"), tabs, session?.defaultTab ?? "");
+  const mailboxFolder = parseInboxFolder(params.get("folder"));
   const [pendingTab, setPendingTab] = useState<ManagerTab | "settings" | null>(null);
 
   useEffect(() => {
@@ -78,10 +81,25 @@ export function ManagerShell({ slug }: { slug: string }) {
   const setTab = useCallback(
     (tab: ManagerTab) => {
       setPendingTab(tab);
-      router.replace(`/${slug}/manager?tab=${tab}`, { scroll: false });
+      const qs = tab === "inbox" && mailboxFolder !== "inbox" ? `tab=inbox&folder=${mailboxFolder}` : `tab=${tab}`;
+      router.replace(`/${slug}/manager?${qs}`, { scroll: false });
+    },
+    [router, slug, mailboxFolder],
+  );
+
+  const setMailboxFolder = useCallback(
+    (folder: InboxFolder) => {
+      setPendingTab("inbox");
+      const qs = folder === "inbox" ? "tab=inbox" : `tab=inbox&folder=${folder}`;
+      router.replace(`/${slug}/manager?${qs}`, { scroll: false });
     },
     [router, slug],
   );
+
+  const openComposeMail = useCallback(() => {
+    setPendingTab("inbox");
+    router.replace(`/${slug}/manager?tab=inbox&compose=1`, { scroll: false });
+  }, [router, slug]);
 
   const openSettings = useCallback(() => {
     setPendingTab("settings");
@@ -107,6 +125,13 @@ export function ManagerShell({ slug }: { slug: string }) {
     enabled: !!session && (session.scope === "general_manager" || session.scope === "floor_ops"),
   });
 
+  const inboxStatus = useQuery({
+    queryKey: qk.inboxStatus(session?.workspace.id ?? ""),
+    queryFn: () => kernel.getInboxStatus(session!.workspace.id),
+    enabled: !!session && tabs.includes("inbox"),
+    staleTime: 20_000,
+  });
+
   const badges = useMemo<Partial<Record<ManagerTab, number>>>(() => {
     const pulse = brief.data?.pulse;
     const openReports = (reports.data ?? []).filter((r) => r.status === "open" || r.status === "assigned").length;
@@ -115,8 +140,9 @@ export function ManagerShell({ slug }: { slug: string }) {
       ops: pulse?.overdueTasks,
       feedback: openReports,
       requests: openReports,
+      inbox: inboxStatus.data?.unreadCount || undefined,
     };
-  }, [brief.data, reports.data]);
+  }, [brief.data, reports.data, inboxStatus.data?.unreadCount]);
 
   const handleSwitchWorkspace = useSwitchBusiness();
 
@@ -191,6 +217,12 @@ export function ManagerShell({ slug }: { slug: string }) {
             logout();
             router.replace(`/${slug}/login`);
           }}
+          mailboxFolder={mailboxFolder}
+          mailboxEmail={inboxStatus.data?.email}
+          mailboxDisplayName={inboxStatus.data?.displayName || session.workspace.name}
+          mailboxCounts={inboxStatus.data?.folderCounts}
+          onMailboxFolder={setMailboxFolder}
+          onComposeMail={openComposeMail}
         />
         <ScreenMain
           className={

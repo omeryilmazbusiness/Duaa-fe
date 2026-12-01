@@ -207,10 +207,14 @@ export interface PortfolioPort {
   getPortfolio(date?: string): Promise<PortfolioView>;
   getHotelPMS(workspaceId: string, date?: string): Promise<HotelPMSView>;
   getInboxStatus(workspaceId: string): Promise<InboxStatus>;
-  listInbox(workspaceId: string): Promise<InboxList>;
+  listInbox(workspaceId: string, folder?: string): Promise<InboxList>;
   syncInbox(workspaceId: string): Promise<InboxList>;
   getInboxMessage(workspaceId: string, messageId: string): Promise<InboxMessage>;
   flagInboxMessage(workspaceId: string, messageId: string, flagged: boolean): Promise<InboxMessage>;
+  moveInboxMessage(workspaceId: string, messageId: string, folder: string): Promise<InboxMessage>;
+  setInboxMessageRead(workspaceId: string, messageId: string, read: boolean): Promise<InboxMessage>;
+  deleteInboxMessage(workspaceId: string, messageId: string): Promise<void>;
+  saveInboxDraft(workspaceId: string, input: { to: string[]; subject: string; body: string }): Promise<InboxMessage>;
   enrichInboxMessage(workspaceId: string, messageId: string): Promise<InboxMessage>;
   saveGmailApp(workspaceId: string, input: { clientId: string; clientSecret: string }): Promise<InboxStatus>;
   startGmailConnect(workspaceId: string): Promise<{ authUrl: string }>;

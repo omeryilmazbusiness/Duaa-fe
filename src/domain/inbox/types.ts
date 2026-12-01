@@ -1,3 +1,5 @@
+export type InboxFolder = "inbox" | "sent" | "drafts" | "archive" | "spam" | "trash";
+
 export type InboxCategory =
   | ""
   | "guest"
@@ -19,6 +21,7 @@ export interface InboxStatus {
   lastSyncStatus?: string;
   lastError?: string;
   unreadCount: number;
+  folderCounts?: Partial<Record<InboxFolder, number>>;
   gmailReady: boolean;
   hasAppCredentials?: boolean;
   authUrl?: string;
@@ -28,7 +31,7 @@ export interface InboxStatus {
 export interface InboxMessage {
   id: string;
   externalId: string;
-  folder: "inbox" | "sent" | string;
+  folder: InboxFolder | string;
   fromName: string;
   fromEmail: string;
   toEmails: string;

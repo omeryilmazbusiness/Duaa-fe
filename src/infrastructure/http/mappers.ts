@@ -1460,6 +1460,14 @@ export function mapTranscribeView(raw: unknown): TranscribeView {
 
 export function mapInboxStatus(raw: unknown): InboxStatus {
   const r = (raw ?? {}) as Record<string, unknown>;
+  const folderCountsRaw = r.folderCounts;
+  let folderCounts: InboxStatus["folderCounts"];
+  if (folderCountsRaw && typeof folderCountsRaw === "object" && !Array.isArray(folderCountsRaw)) {
+    folderCounts = {};
+    for (const [k, v] of Object.entries(folderCountsRaw as Record<string, unknown>)) {
+      if (typeof v === "number") folderCounts[k as keyof NonNullable<InboxStatus["folderCounts"]>] = v;
+    }
+  }
   return {
     connected: Boolean(r.connected),
     provider: typeof r.provider === "string" ? r.provider : undefined,
@@ -1469,6 +1477,7 @@ export function mapInboxStatus(raw: unknown): InboxStatus {
     lastSyncStatus: typeof r.lastSyncStatus === "string" ? r.lastSyncStatus : undefined,
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
     unreadCount: typeof r.unreadCount === "number" ? r.unreadCount : 0,
+    folderCounts,
     gmailReady: Boolean(r.gmailReady),
     hasAppCredentials: Boolean(r.hasAppCredentials),
     authUrl: typeof r.authUrl === "string" ? r.authUrl : undefined,

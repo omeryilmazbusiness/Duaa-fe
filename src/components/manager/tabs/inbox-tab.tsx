@@ -30,6 +30,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
@@ -48,7 +49,9 @@ import {
   arabicReplySubject,
 } from "@/domain/inbox/compose-ar";
 import { canStartGmailOAuth } from "@/domain/inbox/tenancy";
-import type { InboxCategory, InboxList, InboxMessage, InboxStatus } from "@/domain/inbox/types";
+import { parseInboxFolder } from "@/domain/inbox/folder";
+import type { InboxCategory, InboxFolder, InboxList, InboxMessage, InboxStatus } from "@/domain/inbox/types";
+import { MailboxNav, MessageActionBar } from "@/components/manager/tabs/inbox-mailbox-nav";
 import type { SessionPayload } from "@/domain/session/types";
 import type { Messages } from "@/lib/i18n";
 import { kernel } from "@/lib/kernel";
@@ -151,7 +154,10 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const { t, locale } = useLocale();
   const qc = useQueryClient();
   const reduce = useReducedMotion();
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const wid = session.workspace.id;
+  const mailboxFolder = parseInboxFolder(searchParams.get("folder"));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeMode, setComposeMode] = useState<ComposeMode>("new");
@@ -172,7 +178,17 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const [autoEnrichTotal, setAutoEnrichTotal] = useState(0);
   const [autoEnrichDone, setAutoEnrichDone] = useState(0);
   const [enrichEpoch, setEnrichEpoch] = useState(0);
+  const [mobilePane, setMobilePane] = useState<"list" | "detail">("list");
   const attemptedEnrichRef = useRef<Set<string>>(new Set());
+
+  const setMailboxFolder = (folder: InboxFolder) => {
+    const qs = new URLSearchParams(searchParams.toString());
+    qs.set("tab", "inbox");
+    if (folder === "inbox") qs.delete("folder");
+    else qs.set("folder", folder);
+    qs.delete("compose");
+    router.replace(`?${qs.toString()}`, { scroll: false });
+  };
 
   useEffect(() => {
     attemptedEnrichRef.current = new Set();
@@ -188,8 +204,8 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     staleTime: 20_000,
   });
   const inbox = useQuery({
-    queryKey: qk.inbox(wid),
-    queryFn: () => kernel.listInbox(wid),
+    queryKey: qk.inbox(wid, mailboxFolder),
+    queryFn: () => kernel.listInbox(wid, mailboxFolder),
     enabled: Boolean(statusQ.data?.connected),
     staleTime: 20_000,
   });
@@ -204,7 +220,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     const next = `${window.location.pathname}?${params.toString()}`.replace(/\?$/, "");
     window.history.replaceState({}, "", next);
     void qc.invalidateQueries({ queryKey: qk.inboxStatus(wid) });
-    void qc.invalidateQueries({ queryKey: qk.inbox(wid) });
+    void qc.invalidateQueries({ queryKey: ["inbox", wid] });
   }, [qc, t.inboxConnectError, t.inboxConnectedToast, wid]);
 
   const status = statusQ.data ?? inbox.data?.status;
@@ -218,7 +234,8 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   // First page opens Arabic-ready: enrich missing translations with bounded concurrency.
   useEffect(() => {
     if (!inbox.isSuccess || !firstPageKey) return;
-    const list = qc.getQueryData<InboxList>(qk.inbox(wid));
+    if (mailboxFolder !== "inbox") return;
+    const list = qc.getQueryData<InboxList>(qk.inbox(wid, mailboxFolder));
     if (!list) return;
     const targets = selectAutoEnrichTargets(list.messages).filter(
       (id) => !attemptedEnrichRef.current.has(id),
@@ -239,7 +256,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
           try {
             const enriched = await kernel.enrichInboxMessage(wid, id);
             if (cancelled) return;
-            qc.setQueryData<InboxList>(qk.inbox(wid), (prev) =>
+            qc.setQueryData<InboxList>(qk.inbox(wid, mailboxFolder), (prev) =>
               prev ? mergeEnrichedMessage(prev, enriched) : prev,
             );
           } catch {
@@ -261,7 +278,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     return () => {
       cancelled = true;
     };
-  }, [firstPageKey, enrichEpoch, inbox.isSuccess, qc, wid]);
+  }, [firstPageKey, enrichEpoch, inbox.isSuccess, mailboxFolder, qc, wid]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -286,6 +303,13 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   }, [search, filter, dateFrom, dateTo]);
 
   useEffect(() => {
+    setPage(0);
+    setSelectedId(null);
+    setMobilePane("list");
+  }, [mailboxFolder]);
+
+
+  useEffect(() => {
     if (page > pageCount - 1) setPage(Math.max(0, pageCount - 1));
   }, [page, pageCount]);
 
@@ -304,7 +328,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
   const invalidateInbox = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: qk.inboxStatus(wid) }),
-      qc.invalidateQueries({ queryKey: qk.inbox(wid) }),
+      qc.invalidateQueries({ queryKey: ["inbox", wid] }),
     ]);
   };
 
@@ -342,10 +366,11 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
   const sync = useMutation({
     mutationFn: () => kernel.syncInbox(wid),
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
       attemptedEnrichRef.current = new Set();
-      qc.setQueryData(qk.inbox(wid), data);
       if (data.status) qc.setQueryData(qk.inboxStatus(wid), data.status);
+      if (mailboxFolder === "inbox") qc.setQueryData(qk.inbox(wid, "inbox"), data);
+      await invalidateInbox();
       setEnrichEpoch((n) => n + 1);
       toast.success(t.inboxSync);
     },
@@ -371,7 +396,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
       return kernel.enrichInboxMessage(wid, id);
     },
     onSuccess: (msg) => {
-      qc.setQueryData<InboxList>(qk.inbox(wid), (prev) => (prev ? mergeEnrichedMessage(prev, msg) : prev));
+      qc.setQueryData<InboxList>(qk.inbox(wid, mailboxFolder), (prev) => (prev ? mergeEnrichedMessage(prev, msg) : prev));
       setSelectedId(msg.id);
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
@@ -389,6 +414,56 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     onSuccess: async (msg) => {
       await invalidateInbox();
       setSelectedId(msg.id);
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+  });
+
+  const moveMsg = useMutation({
+    mutationFn: ({ id, folder }: { id: string; folder: InboxFolder }) => kernel.moveInboxMessage(wid, id, folder),
+    onSuccess: async () => {
+      setSelectedId(null);
+      setMobilePane("list");
+      await invalidateInbox();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+  });
+
+  const setRead = useMutation({
+    mutationFn: ({ id, read }: { id: string; read: boolean }) => kernel.setInboxMessageRead(wid, id, read),
+    onSuccess: async (msg) => {
+      await invalidateInbox();
+      setSelectedId(msg.id);
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+  });
+
+  const deleteMsg = useMutation({
+    mutationFn: (id: string) => kernel.deleteInboxMessage(wid, id),
+    onSuccess: async () => {
+      setSelectedId(null);
+      setMobilePane("list");
+      await invalidateInbox();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
+  });
+
+  const saveDraft = useMutation({
+    mutationFn: () =>
+      kernel.saveInboxDraft(wid, {
+        to: to.split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean),
+        subject,
+        body: englishPreview || body,
+      }),
+    onSuccess: async () => {
+      toast.success(t.inboxDraftSaved);
+      setComposeOpen(false);
+      setComposeMode("new");
+      setEnglishPreview(null);
+      setTo("");
+      setSubject("");
+      setBody("");
+      setMailboxFolder("drafts");
+      await invalidateInbox();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t.errorTitle),
   });
@@ -433,6 +508,10 @@ export function InboxTab({ session }: { session: SessionPayload }) {
       setTo("");
       setSubject(arabicForwardSubject(message.subject));
       setBody(arabicForwardBody(message));
+    } else if (message && (message.folder === "drafts" || mailboxFolder === "drafts")) {
+      setTo(message.toEmails || "");
+      setSubject(message.subject || "");
+      setBody(message.bodyText || "");
     } else {
       setTo("");
       setSubject("");
@@ -440,6 +519,27 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     }
     setComposeOpen(true);
   };
+
+  const selectMessage = (m: InboxMessage) => {
+    if (m.folder === "drafts" || mailboxFolder === "drafts") {
+      openCompose("new", m);
+      return;
+    }
+    setSelectedId(m.id);
+    setMobilePane("detail");
+    if (!m.isRead) setRead.mutate({ id: m.id, read: true });
+  };
+
+
+  useEffect(() => {
+    if (searchParams.get("compose") !== "1") return;
+    openCompose("new");
+    const qs = new URLSearchParams(searchParams.toString());
+    qs.delete("compose");
+    router.replace(`?${qs.toString()}`, { scroll: false });
+  }, [searchParams, router]);
+
+  const actionBusy = moveMsg.isPending || deleteMsg.isPending;
 
   if (statusQ.isLoading) {
     return (
@@ -541,7 +641,19 @@ export function InboxTab({ session }: { session: SessionPayload }) {
     <div className="-mx-1 flex min-h-0 flex-col" data-testid="inbox-board">
       <header className="flex shrink-0 flex-wrap items-end justify-between gap-3 px-1 pb-5 pt-1">
         <div className="min-w-0">
-          <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">{t.inboxTitle}</h1>
+          <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">
+            {mailboxFolder === "sent"
+              ? t.inboxFolderSent
+              : mailboxFolder === "drafts"
+                ? t.inboxFolderDrafts
+                : mailboxFolder === "archive"
+                  ? t.inboxFolderArchive
+                  : mailboxFolder === "spam"
+                    ? t.inboxFolderSpam
+                    : mailboxFolder === "trash"
+                      ? t.inboxFolderTrash
+                      : t.inboxFolderInbox}
+          </h1>
           <p className="mt-0.5 truncate text-[13px] text-zinc-500">
             {t.inboxConnectedAs.replace("{email}", status.email || "—")}
             {status.unreadCount > 0 ? ` · ${t.inboxUnread.replace("{count}", String(status.unreadCount))}` : ""}
@@ -565,9 +677,24 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
       <motion.div
         layout
-        className="grid h-[min(68vh,720px)] min-h-[420px] gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)] lg:gap-5"
+        className="grid h-[min(72vh,780px)] min-h-[420px] gap-3 lg:grid-cols-[minmax(0,168px)_minmax(0,340px)_minmax(0,1fr)] lg:gap-4"
       >
-        <aside className="flex min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)]">
+        <aside className="hidden min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] lg:flex">
+          <MailboxNav
+            t={t}
+            active={mailboxFolder}
+            counts={status?.folderCounts}
+            onSelect={setMailboxFolder}
+            className="min-h-0 flex-1 overflow-y-auto"
+          />
+        </aside>
+
+        <aside
+          className={cn(
+            "min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)]",
+            mobilePane === "detail" ? "hidden lg:flex" : "flex",
+          )}
+        >
           <div className="relative z-20 flex items-center gap-1.5 border-b border-zinc-100 px-3.5 py-3">
             <label className="flex min-w-0 flex-1 items-center gap-2">
               <Search className="h-4 w-4 shrink-0 text-zinc-400" />
@@ -671,7 +798,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                       >
                         <Star className={cn("h-3.5 w-3.5", m.isFlagged && "fill-amber-400 text-amber-400")} strokeWidth={1.8} />
                       </button>
-                      <button type="button" onClick={() => setSelectedId(m.id)} className="min-w-0 flex-1 py-3 pe-2.5 text-start">
+                      <button type="button" onClick={() => selectMessage(m)} className="min-w-0 flex-1 py-3 pe-2.5 text-start">
                         <span className="flex items-start gap-2.5">
                           <span
                             className={cn(
@@ -746,9 +873,22 @@ export function InboxTab({ session }: { session: SessionPayload }) {
         </aside>
 
         <section
-          className="flex min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white px-4 py-4 shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] sm:px-6 sm:py-5"
+          className={cn(
+            "min-h-0 flex-col overflow-hidden rounded-[24px] border border-zinc-200/70 bg-white px-4 py-4 shadow-[0_18px_40px_-32px_rgba(15,23,42,0.28)] sm:px-6 sm:py-5",
+            mobilePane === "list" ? "hidden lg:flex" : "flex",
+          )}
           data-testid="inbox-detail"
         >
+          <div className="mb-2 flex items-center gap-2 lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobilePane("list")}
+              className="inline-flex h-9 items-center gap-1 rounded-full px-2.5 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-100"
+            >
+              <ChevronLeft className="h-4 w-4 rtl:rotate-180" />
+              {t.inboxTitle}
+            </button>
+          </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <AnimatePresence mode="wait">
               {!selected ? (
@@ -757,15 +897,25 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                 <Detail
                   key={selected.id}
                   message={selected}
+                  folder={mailboxFolder}
                   t={t}
                   locale={locale}
                   enriching={enrichingIds.has(selected.id)}
                   flagging={flag.isPending}
+                  actionBusy={actionBusy}
                   reduce={!!reduce}
                   onEnrich={() => enrich.mutate(selected.id)}
                   onFlag={() => flag.mutate({ id: selected.id, flagged: !selected.isFlagged })}
                   onReply={() => openCompose("reply", selected)}
                   onForward={() => openCompose("forward", selected)}
+                  onArchive={() => moveMsg.mutate({ id: selected.id, folder: "archive" })}
+                  onSpam={() => moveMsg.mutate({ id: selected.id, folder: "spam" })}
+                  onTrash={() => {
+                    if (mailboxFolder === "trash") deleteMsg.mutate(selected.id);
+                    else moveMsg.mutate({ id: selected.id, folder: "trash" });
+                  }}
+                  onInbox={() => moveMsg.mutate({ id: selected.id, folder: "inbox" })}
+                  onToggleRead={() => setRead.mutate({ id: selected.id, read: !selected.isRead })}
                 />
               )}
             </AnimatePresence>
@@ -797,6 +947,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                   englishPreview={englishPreview}
                   converting={convert.isPending}
                   sending={send.isPending}
+                  savingDraft={saveDraft.isPending}
                   reduce={!!reduce}
                   onTo={setTo}
                   onSubject={setSubject}
@@ -810,6 +961,7 @@ export function InboxTab({ session }: { session: SessionPayload }) {
                     setEnglishPreview(null);
                   }}
                   onConvert={() => convert.mutate()}
+                  onSaveDraft={() => saveDraft.mutate()}
                   onEditDraft={() => setEnglishPreview(null)}
                   onConfirmSend={() => send.mutate(englishPreview || body)}
                 />
@@ -824,26 +976,40 @@ export function InboxTab({ session }: { session: SessionPayload }) {
 
 function Detail({
   message,
+  folder,
   t,
   locale,
   enriching,
   flagging,
+  actionBusy,
   reduce,
   onEnrich,
   onFlag,
   onReply,
   onForward,
+  onArchive,
+  onSpam,
+  onTrash,
+  onInbox,
+  onToggleRead,
 }: {
   message: InboxMessage;
+  folder: string;
   t: Messages;
   locale: string;
   enriching: boolean;
   flagging: boolean;
+  actionBusy: boolean;
   reduce: boolean;
   onEnrich: () => void;
   onFlag: () => void;
   onReply: () => void;
   onForward: () => void;
+  onArchive: () => void;
+  onSpam: () => void;
+  onTrash: () => void;
+  onInbox: () => void;
+  onToggleRead: () => void;
 }) {
   const [showOriginal, setShowOriginal] = useState(false);
   const cat = categoryLabel(message.category, t);
@@ -943,6 +1109,20 @@ function Detail({
           </div>
         </div>
       </header>
+
+      <div className="mb-3 shrink-0 border-b border-zinc-100 pb-3">
+        <MessageActionBar
+          t={t}
+          folder={folder}
+          isRead={message.isRead}
+          busy={actionBusy}
+          onArchive={onArchive}
+          onSpam={onSpam}
+          onTrash={onTrash}
+          onInbox={onInbox}
+          onToggleRead={onToggleRead}
+        />
+      </div>
 
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain pb-2 pe-0.5">
         {waitingForArabic ? (
@@ -1402,12 +1582,14 @@ function ComposeSheet({
   englishPreview,
   converting,
   sending,
+  savingDraft,
   reduce,
   onTo,
   onSubject,
   onBody,
   onClose,
   onConvert,
+  onSaveDraft,
   onEditDraft,
   onConfirmSend,
 }: {
@@ -1419,12 +1601,14 @@ function ComposeSheet({
   englishPreview: string | null;
   converting: boolean;
   sending: boolean;
+  savingDraft: boolean;
   reduce: boolean;
   onTo: (v: string) => void;
   onSubject: (v: string) => void;
   onBody: (v: string) => void;
   onClose: () => void;
   onConvert: () => void;
+  onSaveDraft: () => void;
   onEditDraft: () => void;
   onConfirmSend: () => void;
 }) {
@@ -1498,6 +1682,14 @@ function ComposeSheet({
             </label>
             <p className="mt-3 text-[12px] text-zinc-500">{t.inboxSendHint}</p>
             <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onSaveDraft}
+                disabled={!body.trim() || savingDraft}
+                className="inline-flex h-11 items-center gap-2 rounded-full px-4 text-[13px] font-semibold text-zinc-700 ring-1 ring-inset ring-zinc-200 transition hover:bg-zinc-50 disabled:opacity-40"
+              >
+                {savingDraft ? "…" : t.inboxSaveDraft}
+              </button>
               <button
                 type="button"
                 onClick={onConvert}

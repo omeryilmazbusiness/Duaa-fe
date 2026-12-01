@@ -11,6 +11,7 @@ describe("inbox mappers", () => {
       lastSyncAt: "2026-11-29T08:00:00Z",
       lastSyncStatus: "ok",
       unreadCount: 3,
+      folderCounts: { inbox: 6, drafts: 1, spam: 1, trash: 1, archive: 1, sent: 1 },
       gmailReady: true,
       hasAppCredentials: true,
       redirectUrl: "http://localhost:8080/v1/inbox/gmail/callback",
@@ -20,6 +21,7 @@ describe("inbox mappers", () => {
       provider: "gmail",
       email: "gm@duaa-cafe.com",
       unreadCount: 3,
+      folderCounts: { inbox: 6, drafts: 1, spam: 1, trash: 1, archive: 1, sent: 1 },
       gmailReady: true,
       hasAppCredentials: true,
     });

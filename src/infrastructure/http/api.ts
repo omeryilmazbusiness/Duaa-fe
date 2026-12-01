@@ -702,8 +702,9 @@ export class HttpKernelApi implements KernelApi {
     return this.http.request(`/v1/workspaces/${workspaceId}/inbox/status`).then(mapInboxStatus);
   }
 
-  listInbox(workspaceId: string): Promise<InboxList> {
-    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/messages`).then(mapInboxList);
+  listInbox(workspaceId: string, folder: string = "inbox"): Promise<InboxList> {
+    const q = folder && folder !== "inbox" ? `?folder=${encodeURIComponent(folder)}` : "?folder=inbox";
+    return this.http.request(`/v1/workspaces/${workspaceId}/inbox/messages${q}`).then(mapInboxList);
   }
 
   syncInbox(workspaceId: string): Promise<InboxList> {
@@ -719,6 +720,39 @@ export class HttpKernelApi implements KernelApi {
       .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}/flag`, {
         method: "PATCH",
         body: JSON.stringify({ flagged }),
+      })
+      .then(mapInboxMessage);
+  }
+
+  moveInboxMessage(workspaceId: string, messageId: string, folder: string): Promise<InboxMessage> {
+    return this.http
+      .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}/move`, {
+        method: "POST",
+        body: JSON.stringify({ folder }),
+      })
+      .then(mapInboxMessage);
+  }
+
+  setInboxMessageRead(workspaceId: string, messageId: string, read: boolean): Promise<InboxMessage> {
+    return this.http
+      .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}/read`, {
+        method: "PATCH",
+        body: JSON.stringify({ read }),
+      })
+      .then(mapInboxMessage);
+  }
+
+  deleteInboxMessage(workspaceId: string, messageId: string): Promise<void> {
+    return this.http
+      .request(`/v1/workspaces/${workspaceId}/inbox/messages/${messageId}`, { method: "DELETE" })
+      .then(() => undefined);
+  }
+
+  saveInboxDraft(workspaceId: string, input: { to: string[]; subject: string; body: string }): Promise<InboxMessage> {
+    return this.http
+      .request(`/v1/workspaces/${workspaceId}/inbox/drafts`, {
+        method: "POST",
+        body: JSON.stringify(input),
       })
       .then(mapInboxMessage);
   }
